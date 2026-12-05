@@ -569,49 +569,99 @@ Signals an error if:
                 (plist-put props-plist :system body-text)
               props-plist)))))))
 
-;;; Commands
+;;; Compaction
 
-(defun gptel-agent-compact--callback (resp info)
-  "Callback for `gptel-agent-compact'.
+(defconst gptel-agent-compact--max-tool-result-length 8000
+  "Maximum characters of a tool result included in a compaction prompt.
+Longer results retain the first and last half, with an omission marker.")
 
-See `gptel-request' for the meanings of RESP and INFO."
-  (let ((buf (plist-get info :buffer))
-        (pos (plist-get info :position)))
-    (cond
-     ((not (buffer-live-p buf))
-      (user-error "Session buffer \"%s\" is no longer available"
-                  (buffer-name buf)))
-     ((null resp)                       ;error
-      (with-current-buffer buf
-        (gptel--update-status
-         (format " Error: %s" (gptel--to-string (plist-get info :status))) 'error))
-      (message
-       "Prompt compaction failed with error %S, see *Messages* buffer for details"
-       (plist-get info :status))
-      (let ((inhibit-message t))
-        (message "Error details:\n%S" (plist-get info :error))))
-     ((stringp resp)
-      (with-current-buffer buf
-        (goto-char pos)
-        (save-restriction
-          (if-let* ((region-markers (plist-get info :context)))
-              (apply #'narrow-to-region region-markers)
-            (narrow-to-region (point-min) pos))
-          (if (or buffer-read-only
-                  (get-char-property (point) 'read-only)
-                  (/= (previous-single-char-property-change (point) 'read-only)
-                      (point-min)))
-              (user-error "Cannot compact session: read-only text in buffer")
-            ;; Replace chat text
-            (delete-region (point-min) (point-max))
-            (insert resp)
-            (unless (eq (char-before) 10) (insert "\n"))))
-        (gptel--update-status " Ready" 'success)))
-     ((and (consp resp) (eq (car resp) 'reasoning)) nil)
-     (t (with-current-buffer buf        ;Tool called -- should not happen!
+(defun gptel-agent-compact--buffer-copy ()
+  "Return a temporary transcript buffer for the region or text up to point.
+Respect narrowing and user/assistant roles; omit ignored spans and render
+tools as text, clipping long results."
+  (let* ((start (if (use-region-p) (region-beginning) (point-min)))
+         (end (if (use-region-p) (region-end) (point)))
+         (conversation-buffer (current-buffer))
+         (compaction-buffer (gptel--with-buffer-copy conversation-buffer nil nil
+                              (insert "<START OF TRANSCRIPT>\n")
+                              (current-buffer))))
+    (save-excursion
+      (goto-char start)
+      (while (< (point) end)
+        (let* ((from (point))
+               (kind (get-text-property from 'gptel))
+               (to (next-single-property-change from 'gptel nil end)))
+          (pcase kind
+            ('ignore)
+            (`(tool . ,id)
+             (let ((result-start from) call)
+               (condition-case nil
+                   (save-restriction
+                     (narrow-to-region from to)
+                     (setq call (read (current-buffer)))
+                     (if (and (listp call) (plist-get call :name))
+                         (setq result-start (point))
+                       (setq call nil)))
+                 (error (setq call nil)))
+               (goto-char result-start)
+               (skip-chars-forward " \t\n\r" to)
+               (setq result-start (point))
+               (with-current-buffer compaction-buffer
+                 (insert
+                  (format "\n-------\nTool call%s:\nName: %s\nArguments: %s\nResult:\n"
+                          (if id (format " (id %s)" id) "")
+                          (plist-get call :name)
+                          (prin1-to-string (plist-get call :args))))
+                 (insert-buffer-substring-no-properties
+                  conversation-buffer result-start to)
+                 (let ((result-length (+ (- to result-start) (skip-chars-backward " \t\n\r"))))
+                   (when-let* ((gptel-agent-compact--max-tool-result-length)
+                               (extra (- result-length gptel-agent-compact--max-tool-result-length))
+                               ((> extra 0)))
+                     (save-excursion
+                       (backward-char (floor gptel-agent-compact--max-tool-result-length 2))
+                       (delete-char (- extra))
+                       (insert (format "\n\n[... %d characters omitted ...]\n\n" extra)))))
+                 (insert "\n-------\n"))))
+            (_
+             (with-current-buffer compaction-buffer
+               (insert-buffer-substring conversation-buffer from to))))
+          (goto-char to))))
+    (with-current-buffer compaction-buffer
+      (insert "\n<END OF TRANSCRIPT>"))
+    compaction-buffer))
+
+(defun gptel-agent-compact--post (info)
+  "Replace conversation chunk with compacted summary.
+Request INFO contains references to the conversation and compaction
+buffers."
+  (pcase-let ((buf (plist-get info :buffer))
+              (start-marker (plist-get info :position))
+              (tracking-marker (plist-get info :tracking-marker))
+              (`(,conv-buf . ,bounds) (plist-get info :context)))
+    (unwind-protect
+        (if (and tracking-marker (not (plist-get info :error)))
+            (with-current-buffer conv-buf
+              (save-excursion
+                (save-restriction
+                  (apply #'narrow-to-region bounds)
+                  (goto-char (point-max))
+                  (if (or buffer-read-only
+                          (get-char-property (point) 'read-only)
+                          (/= (previous-single-char-property-change (point) 'read-only)
+                              (point-min)))
+                      (user-error "Cannot compact session: read-only text in buffer")
+                    ;; Replace chat text
+                    (delete-region (point-min) (point-max))
+                    (insert-buffer-substring buf start-marker tracking-marker)
+                    (unless (eq (char-before) 10) (insert "\n")))))
+              (gptel--update-status " Ready" 'success))
           (plist-put info :error "Compaction failed")
-          (gptel--update-status " Error: Compaction failed" 'error)
-          (message "Prompt compaction stalled or failed"))))))
+          (with-current-buffer conv-buf
+            (gptel--update-status " Error: Compaction failed")
+            (message "Prompt compaction stalled or failed: %s"
+                     (plist-get info :error))))
+      (kill-buffer buf))))
 
 (defun gptel-agent-compact (&optional extra post-func confirm)
   "Compact contents of buffer up to point, or region if active.
@@ -640,25 +690,35 @@ confirmation before proceeding."
                      "  Proceed?"))
       (user-error "Prompt compaction canceled")))
   (gptel--update-status " Compacting..." 'warning)
-  (let* ((gptel-include-reasoning)
-         (gptel-use-tools)
-         (gptel-org-branching-context)
-         (fsm (gptel-request nil
-                :system
-                (if extra
-                    (concat (gptel--parse-directive gptel-agent-compact-prompt t)
-                            "\n\nAdditional instructions:\n\n" extra)
-                  gptel-agent-compact-prompt)
-                :transforms (list 'gptel--transform-add-context)
-                :context (when (use-region-p)
-                           (pcase-let ((`(,from . ,to) (car (region-bounds))))
-                             (list (set-marker (make-marker) from)
-                                   (set-marker (make-marker) to))))
-                :callback #'gptel-agent-compact--callback)))
-    (prog1 fsm
-      (when (functionp post-func)
-        (let ((info (gptel-fsm-info fsm)))
-          (plist-put info :post (cons post-func (plist-get info :post))))))))
+  (let ((context
+         (cons (current-buffer)
+               (if (use-region-p)
+                    (pcase-let ((`(,from . ,to) (car (region-bounds))))
+                      (list (set-marker (make-marker) from)
+                            (set-marker (make-marker) to)))
+                 (list (point-min) (point-marker))))))
+    (with-current-buffer (gptel-agent-compact--buffer-copy)
+      (goto-char (point-max))
+      (let* ((gptel-include-reasoning)
+             (gptel-use-tools)
+             (gptel-org-branching-context)
+             (fsm (gptel-request nil
+                    :system
+                    (if extra
+                        (concat (gptel--parse-directive gptel-agent-compact-prompt t)
+                                "\n\nAdditional instructions:\n\n" extra)
+                      gptel-agent-compact-prompt)
+                    :transforms (list 'gptel--transform-add-context)
+                    :stream gptel-stream
+                    :context context))) ;insertion callback is automatically set
+        (prog1 fsm
+          (let ((info (gptel-fsm-info fsm)))
+            (when (functionp post-func)
+              (plist-put info :post (cons post-func (plist-get info :post))))
+            (plist-put info :post (cons #'gptel-agent-compact--post
+                                        (plist-get info :post)))))))))
+
+;;; Entry points
 
 ;;;###autoload
 (defun gptel-agent (&optional project-dir agent-preset)
