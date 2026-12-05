@@ -705,8 +705,10 @@ confirmation before proceeding."
              (fsm (gptel-request nil
                     :system
                     (if extra
-                        (concat (gptel--parse-directive gptel-agent-compact-prompt t)
-                                "\n\nAdditional instructions:\n\n" extra)
+                        (concat
+                         (car-safe (gptel--parse-directive
+                                    gptel-agent-compact-prompt t))
+                         "\n\nAdditional instructions:\n\n" extra)
                       gptel-agent-compact-prompt)
                     :transforms (list 'gptel--transform-add-context)
                     :stream gptel-stream
@@ -729,7 +731,7 @@ this session, which defaults to the default `gptel-agent'."
   (interactive
    (list (if current-prefix-arg
              (funcall project-prompter)
-           (if-let ((proj (project-current)))
+           (if-let* ((proj (project-current)))
                (project-root proj)
              default-directory))
          'gptel-agent))
