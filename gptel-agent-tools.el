@@ -1039,16 +1039,59 @@ MAX-LINES is the number of lines to keep, defaulting to 50."
       (insert (format "\n\n[Use Read tool with file_path=\"%s\" to view full results]"
                       temp-file)))))
 
+(defconst gptel-agent--glob-program
+  (cl-loop for (program . regexp) in '(("tree" . "\\`tree v")
+                                       ("find" . "GNU findutils"))
+           when (and (executable-find program)
+                     (with-temp-buffer
+                       (and (eql 0 (call-process program nil '(t nil) nil
+                                                 "--version"))
+                            (string-match-p regexp (buffer-string)))))
+           return program)
+  "Program used by `gptel-agent--glob' for local directories.
+\"tree\" or GNU \"find\" if available, nil to use Emacs Lisp instead.
+Checking the version rejects namesakes such as MS-Windows' tree.com
+and find.exe.")
+
+(defun gptel-agent--glob-elisp (pattern dir depth)
+  "Insert files under DIR whose basename matches PATTERN, newest first.
+Emacs Lisp fallback for `gptel-agent--glob', which see for PATTERN
+and DEPTH."
+  (let* ((root-depth (length (file-name-split (directory-file-name dir))))
+         (case-fold-search t)
+         (files
+          (directory-files-recursively
+           dir (wildcard-to-regexp pattern) nil
+           (lambda (subdir)
+             (and (not (string= (file-name-nondirectory subdir) ".git"))
+                  (file-accessible-directory-p subdir)
+                  (or (not (natnump depth))
+                      ;; SUBDIR is at depth N relative to DIR; its
+                      ;; files are at depth N + 1.
+                      (< (- (length (file-name-split subdir)) root-depth)
+                         depth))))))
+         (dated (mapcar (lambda (file)
+                          (cons (file-attribute-modification-time
+                                 (file-attributes file))
+                                file))
+                        (unless (eql depth 0)
+                          (cl-remove ".git" files
+                                     :key #'file-name-nondirectory
+                                     :test #'string=)))))
+    (dolist (entry (sort dated (lambda (a b) (time-less-p (car b) (car a)))))
+      (insert (file-local-name (cdr entry)) "\n"))))
+
 (defun gptel-agent--glob (pattern &optional path depth)
-  "Find files matching PATTERN using `tree' or GNU find.
+  "Find files matching PATTERN using `tree', GNU find or Emacs Lisp.
 
 PATTERN is a case-insensitive glob pattern applied to file
 basenames, like \"*.el\".
 PATH is the optional directory to search (defaults to current directory).
 DEPTH limits recursion depth when provided (non-negative integer).
 
-Uses `tree' when available, falling back to GNU find.  Hidden files
-and directories are included; .git directories are skipped.
+Uses `tree' when available, falling back to GNU find and then to
+`gptel-agent--glob-elisp'.  Hidden files and directories are
+included; .git directories are skipped.
 
 Returns a string listing matching files with full paths, sorted by
 modification time, newest first.  If the output is too large (>20000
@@ -1056,56 +1099,63 @@ chars), it writes the full results to a temporary file and returns a
 truncated version with instructions to use `Read' for the full
 contents.
 
-Raises an error if PATTERN is empty, PATH is not readable, or
-neither the `tree' nor the `find' executable is found."
+Raises an error if PATTERN is empty or PATH is not readable."
   (when (string-empty-p pattern)
     (error "Error: pattern must not be empty"))
   (if path
       (unless (and (file-readable-p path) (file-directory-p path))
         (error "Error: path %s is not readable" path))
     (setq path "."))
-  (let* ((use-tree (executable-find "tree" t))
-         (program (cond (use-tree "tree")
-                        ((executable-find "find" t) "find")
-                        (t (error "Error: Neither `tree` nor `find` \
-executable found.  This tool cannot be used"))))
-         (full-path (expand-file-name path)))
+  (let* ((full-path (expand-file-name path))
+         (program (if (file-remote-p full-path)
+                      (cond ((executable-find "tree" t) "tree")
+                            ((executable-find "find" t) "find"))
+                    gptel-agent--glob-program))
+         (use-tree (equal program "tree")))
     (with-temp-buffer
-      (let* ((local-path (file-local-name full-path))
-             (args
-              (if use-tree
-                  (let ((tree-args (list "-a" "-r" "-l" "-f" "-i" "-I" ".git"
-                                         "--sort=mtime" "--ignore-case"
-                                         "--prune" "-P" pattern local-path)))
-                    (if (natnump depth)
-                        (nconc tree-args
-                               (list "-L" (number-to-string depth)))
-                      tree-args))
-                (nconc
-                 (list "-L" local-path)
-                 (and (natnump depth)
-                      (list "-maxdepth" (number-to-string depth)))
-                 (list "(" "-name" ".git" ")" "-prune"
-                       "-o" "(" "-type" "f" "-iname" pattern
-                       "-printf" "%30T@\t%p\n" ")"))))
-             (exit-code (apply #'process-file program nil t nil args)))
-        (unless use-tree
-          ;; find prints "%30T@\t%p\n" per match: drop diagnostics that
-          ;; leaked into stdout, sort by mtime newest first (the padded
-          ;; timestamp makes a lexicographic sort equivalent to a
-          ;; numeric one), then strip the timestamp field.
-          (when (> (buffer-size) 0)
-            (keep-lines "^[ 0-9.]+\t" (point-min) (point-max))
-            (sort-lines t (point-min) (point-max))
+      (if (not program)
+          (gptel-agent--glob-elisp pattern full-path depth)
+        (let* ((local-path (file-local-name full-path))
+               (args
+                (if use-tree
+                    (let ((tree-args (list "-a" "-r" "-l" "-f" "-i" "-I" ".git"
+                                           "--sort=mtime" "--ignore-case"
+                                           "--prune" "-P" pattern local-path)))
+                      (if (natnump depth)
+                          (nconc tree-args
+                                 (list "-L" (number-to-string depth)))
+                        tree-args))
+                  (nconc
+                   (list "-L" local-path)
+                   (and (natnump depth)
+                        (list "-maxdepth" (number-to-string depth)))
+                   (list "(" "-name" ".git" ")" "-prune"
+                         "-o" "(" "-type" "f" "-iname" pattern
+                         "-printf" "%30T@\t%p\n" ")"))))
+               ;; Cygwin/MSYS programs started from native MS-Windows
+               ;; programs expand wildcards in their arguments.
+               (process-environment
+                (if (eq system-type 'windows-nt)
+                    (append '("CYGWIN=noglob" "MSYS=noglob") process-environment)
+                  process-environment))
+               (exit-code (apply #'process-file program nil t nil args)))
+          (unless use-tree
+            ;; find prints "%30T@\t%p\n" per match: drop diagnostics that
+            ;; leaked into stdout, sort by mtime newest first (the padded
+            ;; timestamp makes a lexicographic sort equivalent to a
+            ;; numeric one), then strip the timestamp field.
+            (when (> (buffer-size) 0)
+              (keep-lines "^[ 0-9.]+\t" (point-min) (point-max))
+              (sort-lines t (point-min) (point-max))
+              (goto-char (point-min))
+              (while (re-search-forward "^[ 0-9.]+\t" nil t)
+                (replace-match ""))))
+          (when (/= exit-code 0)
             (goto-char (point-min))
-            (while (re-search-forward "^[ 0-9.]+\t" nil t)
-              (replace-match ""))))
-        (when (/= exit-code 0)
-          (goto-char (point-min))
-          (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
-                          exit-code)))
-        (gptel-agent--truncate-buffer "glob")
-        (buffer-string)))))
+            (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
+                            exit-code)))))
+      (gptel-agent--truncate-buffer "glob")
+      (buffer-string))))
 
 ;;;; Read files or directories
 (defun gptel-agent--read-file-lines (filename start-line end-line)

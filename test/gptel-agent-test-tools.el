@@ -205,40 +205,36 @@ Below the size threshold in KB, the file is read as usual."
 
 ;;;; Glob tool
 
-(defvar gptel-agent-test-glob-force-find nil
-  "If non-nil, `gptel-agent-test-glob-invoke' forces the find branch.")
-
 (defun gptel-agent-test-glob-invoke (pattern &optional depth path)
   "Call `gptel-agent--glob' with PATTERN, DEPTH and PATH.
-PATH defaults to `default-directory'.  If
-`gptel-agent-test-glob-force-find' is non-nil, stub `executable-find'
-so that \"tree\" resolves to nil, forcing the find code path."
-  (let ((path (or path default-directory)))
-    (if (and gptel-agent-test-glob-force-find
-             (executable-find "find" t))
-        (let ((find-path (executable-find "find" t)))
-          (cl-letf (((symbol-function 'executable-find)
-                     (lambda (command &optional _remote)
-                       (and (string= command "find") find-path))))
-            (gptel-agent--glob pattern path depth)))
-      (gptel-agent--glob pattern path depth))))
+PATH defaults to `default-directory'."
+  (gptel-agent--glob pattern (or path default-directory) depth))
+
+(defun gptel-agent-test-glob-gnu-find-p ()
+  "Return non-nil if GNU find is installed."
+  (and (executable-find "find")
+       (string-match-p "GNU findutils"
+                       (shell-command-to-string "find --version"))))
 
 (defmacro gptel-agent-test-deftest-glob (name docstring &rest body)
-  "Define ERT tests NAME-tree and NAME-find, both running BODY.
-Each variant skips itself when the corresponding executable is
-missing; the find variant additionally stubs `executable-find' to
-force the find branch of `gptel-agent--glob' even when `tree' is
-installed."
+  "Define ERT tests NAME-tree, NAME-find and NAME-elisp, running BODY.
+Each variant binds `gptel-agent--glob-program' to force a backend of
+`gptel-agent--glob'.  The tree and find variants skip themselves when
+that program is not usable."
   (declare (indent 1) (doc-string 2))
   `(progn
      (ert-deftest ,(intern (concat (symbol-name name) "-tree")) ()
        ,docstring
-       (skip-unless (executable-find "tree"))
+       (skip-unless (equal gptel-agent--glob-program "tree"))
        ,@body)
      (ert-deftest ,(intern (concat (symbol-name name) "-find")) ()
        ,(concat docstring "  Exercises the `find' branch.")
-       (skip-unless (executable-find "find"))
-       (let ((gptel-agent-test-glob-force-find t))
+       (skip-unless (gptel-agent-test-glob-gnu-find-p))
+       (let ((gptel-agent--glob-program "find"))
+         ,@body))
+     (ert-deftest ,(intern (concat (symbol-name name) "-elisp")) ()
+       ,(concat docstring "  Exercises the Emacs Lisp fallback.")
+       (let ((gptel-agent--glob-program nil))
          ,@body))))
 
 (defun gptel-agent-test-glob-fixture ()
@@ -335,33 +331,50 @@ The path argument is rejected before any external program runs."
 (gptel-agent-test-deftest-glob gptel-agent-test-glob-truncates-large-output
   "Test that output over 20000 chars is truncated with a notice."
   (gptel-agent-test-with-temp-dir
-    (dotimes (i 80)
+    ;; Keep names short enough for MS-Windows' 260-char path limit.
+    (dotimes (i 250)
       (write-region "" nil (expand-file-name
-                            (format "%s%d.txt" (make-string 240 ?a) i))))
+                            (format "%s%d.txt" (make-string 100 ?a) i))))
     (let ((result (gptel-agent-test-glob-invoke "*")))
       (should (string-match-p "results too large" result))
       (should (string-match-p "Stored in:" result)))))
 
 (ert-deftest gptel-agent-test-glob-branches-agree ()
-  "Test that the tree and find branches return the same file set."
-  (skip-unless (and (executable-find "tree") (executable-find "find")))
+  "Test that all usable backends return the same file set."
   (gptel-agent-test-with-temp-dir
     (gptel-agent-test-glob-fixture)
-    (let* ((tree-result (gptel-agent-test-glob-invoke "*.txt"))
-           (find-result (let ((gptel-agent-test-glob-force-find t))
-                          (gptel-agent-test-glob-invoke "*.txt")))
-           (paths
-            (lambda (result)
-              (sort
-               (delq nil (mapcar
-                          (lambda (line)
-                            (and (string-prefix-p temp-dir line)
-                                 (file-regular-p line)
-                                 line))
-                          (split-string result "\n")))
-               #'string<))))
-      (should (equal (funcall paths tree-result)
-                     (funcall paths find-result))))))
+    (let* ((paths
+            (lambda (program)
+              (let ((gptel-agent--glob-program program))
+                (sort
+                 (delq nil (mapcar
+                            (lambda (line)
+                              (and (string-prefix-p temp-dir line)
+                                   (file-regular-p line)
+                                   line))
+                            (split-string
+                             (gptel-agent-test-glob-invoke "*.txt") "\n")))
+                 #'string<))))
+           (programs (append (and (equal gptel-agent--glob-program "tree")
+                                  '("tree"))
+                             (and (gptel-agent-test-glob-gnu-find-p)
+                                  '("find"))))
+           (expected (funcall paths nil)))
+      (skip-unless programs)
+      (dolist (program programs)
+        (should (equal (funcall paths program) expected))))))
+
+(ert-deftest gptel-agent-test-glob-disables-msys-globbing ()
+  "Test that Cygwin/MSYS argument globbing is turned off on MS-Windows."
+  (gptel-agent-test-with-temp-dir
+    (let ((system-type 'windows-nt)
+          (gptel-agent--glob-program "find")
+          env)
+      (cl-letf (((symbol-function 'process-file)
+                 (lambda (&rest _) (setq env process-environment) 0)))
+        (gptel-agent-test-glob-invoke "*.md"))
+      (should (member "MSYS=noglob" env))
+      (should (member "CYGWIN=noglob" env)))))
 
 ;;;; Edit tool
 
