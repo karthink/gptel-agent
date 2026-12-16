@@ -67,6 +67,7 @@
 (require 'compat)
 (require 'gptel)
 (require 'gptel-agent-tools)
+(require 'gptel-agent-task)
 (eval-when-compile (require 'cl-lib))
 
 (declare-function yaml-parse-string "yaml")
