@@ -49,7 +49,7 @@ parameters take precedence over this value."
                  (plist  :tag "Preset plist spec"))
   :group 'gptel-agent)
 
-(defcustom gptel-agent-task-buffer-function #'gptel-agent-task-buffer
+(defcustom gptel-agent-task-buffer-function #'gptel-agent--task-buffer
   "Function used to create a subagent task buffer.
 Called with the parent buffer as its sole argument.  It must return a
 live buffer suitable for a gptel conversation.  The task runner applies
@@ -72,16 +72,48 @@ Hook errors are reported without preventing delivery to the parent."
 
 ;;; Task tool (sub-agent)
 
-(defun gptel-agent-task-buffer (parent-buffer)
+(defvar gptel-agent--task-buffer-pool-size 10
+  "Target number of live task buffers retained per parent buffer.
+`gptel-agent--task-buffer' removes the oldest completed task buffers
+to make room for a new one.  Active tasks and buffers whose kill is
+refused are retained, so this target may be exceeded.
+Cleanup runs only when creating a new task buffer.")
+
+(defvar-local gptel-agent--task-buffer-count 1
+  "Counter used to number task buffers created from this parent buffer.
+`gptel-agent--task-buffer' increments this before generating each name,
+independently of how many task buffers remain alive.")
+
+(defun gptel-agent--task-buffer (parent-buffer)
   "Create and return a new gptel buffer for a task from PARENT-BUFFER.
 Name it using the parent buffer's name and the next subagent number,
 with an additional suffix if needed to keep the name unique.
+
+First remove dead entries from the parent's task buffer list, then
+kill the oldest completed task buffers to make room within
+`gptel-agent--task-buffer-pool-size'.  Active tasks and buffers whose
+kill is refused are retained even if the target is exceeded.
+The caller is responsible for adding the new buffer to the list.
+
 This is the default for `gptel-agent-task-buffer-function'."
-  (gptel (generate-new-buffer-name
-          (format "*%s-subagent-%s*"
-                  (string-trim (buffer-name parent-buffer) "*" "*")
-                  (1+ (length (buffer-local-value
-                               'gptel-agent--task-buffers parent-buffer)))))))
+  (with-current-buffer parent-buffer
+    ;; First clean buffers already killed.
+    (setq gptel-agent--task-buffers (seq-filter #'buffer-live-p gptel-agent--task-buffers))
+    ;; The new buffers are pushed to `gptel-agent--task-buffers'.
+    ;; Hence, removing the buffer in the end of the list.
+    (cl-loop for buf in (reverse gptel-agent--task-buffers)
+             while (>= (length gptel-agent--task-buffers) gptel-agent--task-buffer-pool-size)
+             when (and (not (buffer-local-value 'gptel-agent--task-context buf))
+                       (kill-buffer buf))
+             do (setq gptel-agent--task-buffers
+                      (delq buf gptel-agent--task-buffers))))
+  (gptel
+   (generate-new-buffer-name
+    (format "*%s-subagent-%s*"
+            (string-trim (buffer-name parent-buffer) "*" "*")
+            (incf (buffer-local-value
+                   'gptel-agent--task-buffer-count
+                   parent-buffer))))))
 
 (defun gptel-agent--task-preview-setup (arg-values _info)
   "Preview setup for Agent.
@@ -187,8 +219,18 @@ ARG-VALUES is a list: (type description prompt)"
        (concat msg (propertize "Waiting..." 'face 'warning) "\n"
                gptel-agent--hrule)))))
 
-(defvar-local gptel-agent--task-buffers nil)
-(defvar-local gptel-agent--task-context nil)
+(defvar-local gptel-agent--task-buffers nil
+  "Task buffers created from this parent buffer, newest first.
+`gptel-agent--task' pushes each new buffer onto this list.
+`gptel-agent--task-buffer' removes dead entries and prunes completed
+task buffers.")
+
+(defvar-local gptel-agent--task-context nil
+  "Context plist for this subagent's task while its parent awaits a result.
+Contains the parent callback, buffer and positions, task overlay,
+confirmation overlays, and accumulated output with its prefix.
+Cleared when the task returns a result, after which this buffer can
+be used as a regular gptel conversation.")
 
 ;; The subagent specific handlers (i.e., `gptel-agent--*' handlers
 ;; below) will not do anything after the subagent has completed its
