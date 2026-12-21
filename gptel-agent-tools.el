@@ -52,7 +52,6 @@
 (declare-function gptel-agent-read-file "gptel-agent")
 
 (defvar url-http-end-of-headers)
-(defvar gptel-agent--agents)
 (defvar gptel-agent--skills)
 (defconst gptel-agent--hrule
   (propertize "\n" 'face '(:inherit shadow :underline t :extend t)))
@@ -64,24 +63,6 @@ the entire file and requires a line range.
 
 Default: 400 KB."
   :type 'integer
-  :group 'gptel-agent)
-
-(defcustom gptel-agent-preset nil
-  "gptel preset to apply when calling sub-agents.
-
-If you want sub-agent calls to use a different backend or (typically
-smaller or cheaper) model from the main LLM in use, you can specify it
-here, along with any other gptel settings.
-
-It can specified as the name (a symbol) of a preset defined with
-`gptel-make-preset', or as a plist with preset keys like :backend and
-:model.  See this function for recognized keys and types.
-
-Note that you can also specify these parameters per-agent in the agent
-files, in the Markdown frontmatter or Org properties.  Agent-specific
-parameters take precedence over this value."
-  :type '(choice (symbol :tag "Name of preset")
-                 (plist  :tag "Preset plist spec"))
   :group 'gptel-agent)
 
 ;;; Tool use preview
@@ -1379,184 +1360,13 @@ the known skills as string ready to be included to the context."
                 (buffer-string)))
           (format "Could not load body of skill %s" skill))))))
 
-;;; Task tool (sub-agent)
-(defvar gptel-agent-request--handlers
-  `((WAIT ,#'gptel-agent--indicate-wait
-          ,#'gptel--handle-wait)
-    (TPRE ,#'gptel--handle-pre-tool ,#'gptel--fsm-transition)
-    (TOOL ,#'gptel-agent--indicate-tool-call
-          ,#'gptel--handle-tool-use)
-    (TRET ,#'gptel--handle-post-tool
-          ,#'gptel--handle-tool-result))
-  "See `gptel-request--handlers'.")
-
-(defun gptel-agent--task-preview-setup (arg-values _info)
-  "Preview setup for Agent.
-INFO is the tool call info plist.
-ARG-VALUES is a list: (type description prompt)"
-  (pcase-let ((from (point))
-              (`(,type ,desc ,prompt) arg-values))
-    (insert "("
-            (propertize "Agent " 'font-lock-face 'font-lock-keyword-face)
-            (propertize (prin1-to-string type)
-                        'font-lock-face 'font-lock-escape-face)
-            " " (propertize (prin1-to-string desc)
-                            'font-lock-face
-                            '(:inherit font-lock-constant-face :inherit bold))
-            "\n" (propertize (prin1-to-string prompt)
-                             'line-prefix "  "
-                             'wrap-prefix "  "
-                             'font-lock-face 'font-lock-constant-face)
-            ")\n\n")
-    (gptel-agent--confirm-overlay from (point) t)))
-
-(defun gptel-agent--indicate-wait (fsm)
-  "Display waiting indicator for agent task FSM."
-  (when-let* ((info (gptel-fsm-info fsm))
-              (info-ov (plist-get info :context))
-              (count (overlay-get info-ov 'count)))
-    (run-at-time
-     1.5 nil
-     (lambda (ov count)
-       (when (and (overlay-buffer ov)
-                  (eql (overlay-get ov 'count) count))
-         (let* ((task-msg (overlay-get ov 'msg))
-                (new-info-msg
-                 (concat task-msg
-                         (concat
-                          (propertize "Waiting... " 'face 'warning) "\n"
-                          (propertize "\n" 'face
-                                      '(:inherit shadow :underline t :extend t))))))
-           (overlay-put ov 'after-string new-info-msg))))
-     info-ov count)))
-
-(defun gptel-agent--indicate-tool-call (fsm)
-  "Display tool call indicator for agent task FSM."
-  (when-let* ((info (gptel-fsm-info fsm))
-              (tool-use (plist-get info :tool-use))
-              (ov (plist-get info :context)))
-    ;; Update overlay with tool calls
-    (when (overlay-buffer ov)
-      (let* ((task-msg (overlay-get ov 'msg))
-             (info-count (overlay-get ov 'count))
-             (new-info-msg))
-        (setq new-info-msg
-              (concat task-msg
-                      (concat
-                       (propertize "Calling Tools... " 'face 'mode-line-emphasis)
-                       (if (= info-count 0) "\n" (format "(+%d)\n" info-count))
-                       (mapconcat (lambda (call)
-                                    (gptel--format-tool-call
-                                     (plist-get call :name)
-                                     (map-values (plist-get call :args))))
-                                  tool-use)
-                       "\n" gptel-agent--hrule)))
-        (overlay-put ov 'count (+ info-count (length tool-use)))
-        (overlay-put ov 'after-string new-info-msg)))))
-
-(defun gptel-agent--task-overlay (where &optional agent-type description)
-  "Create overlay for agent task at WHERE with AGENT-TYPE and DESCRIPTION."
-  (let* ((bounds                  ;where to place the overlay, handle edge cases
-          (save-excursion
-            (goto-char where)
-            (when (bobp) (insert "\n"))
-            (if (and (bolp) (eolp))
-                (cons (1- (point)) (point))
-              (cons (line-beginning-position) (line-end-position)))))
-         (ov (make-overlay (car bounds) (cdr bounds) nil t))
-         (model
-          (propertize (concat (gptel--model-name gptel-model))
-                      'face 'font-lock-comment-face))
-         (msg (concat
-               (unless (eq (char-after (car bounds)) 10) "\n")
-               "\n" gptel-agent--hrule
-               (propertize (concat (capitalize agent-type) " Task: ")
-                           'face 'font-lock-escape-face)
-               (propertize (or description "(no description)") 'face 'font-lock-doc-face)
-               (propertize
-                " " 'display
-                (if (and (display-graphic-p) (fboundp 'string-pixel-width))
-                    `(space :align-to (- right (,(string-pixel-width model))))
-                  `(space :align-to (- right ,(+ 5 (string-width model))))))
-               model "\n")))
-    (prog1 ov
-      (overlay-put ov 'gptel-agent t)
-      (overlay-put ov 'count 0)
-      (overlay-put ov 'msg msg)
-      (overlay-put ov 'line-prefix "")
-      (overlay-put
-       ov 'after-string
-       (concat msg (propertize "Waiting..." 'face 'warning) "\n"
-               gptel-agent--hrule)))))
-
-(defun gptel-agent--task (main-cb agent-type description prompt)
-  "Call a gptel agent to do specific compound tasks.
-
-MAIN-CB is the main callback to return a value to the main loop.
-AGENT-TYPE is the name of the agent.
-DESCRIPTION is a short description of the task.
-PROMPT is the detailed prompt instructing the agent on what is required."
-  (gptel-with-preset
-      (nconc (list :include-reasoning nil
-                   :use-tools t
-                   :context nil)       ;Can be overriden by agent
-              (and gptel-agent-preset
-                   (copy-sequence
-                    (cl-etypecase gptel-agent-preset
-                      (symbol (gptel-get-preset gptel-agent-preset))
-                      (plist gptel-agent-preset))))
-              (cdr (assoc agent-type gptel-agent--agents)))
-    (let* ((info (gptel-fsm-info gptel--fsm-last))
-           (where (or (plist-get info :tracking-marker)
-                      (plist-get info :position)))
-           (partial (format "%s result for task: %s\n\n"
-                            (capitalize agent-type) description)))
-      (gptel--update-status " Calling Agent..." 'font-lock-escape-face)
-      (gptel-request prompt
-        :context (gptel-agent--task-overlay where agent-type description)
-        :fsm (gptel-make-fsm :table gptel-send--transitions
-                             :handlers gptel-agent-request--handlers)
-        :transforms (list #'gptel--transform-add-context)
-        :callback
-        (lambda (resp info)
-          (let ((ov (plist-get info :context)))
-            (pcase resp
-              ('nil
-               (delete-overlay ov)
-               (funcall main-cb
-                        (format "Error: Task %s could not finish task \"%s\". \
-
-Error details: %S"
-                                agent-type description (plist-get info :error))))
-              (`(tool-call . ,calls)
-               (unless (plist-get info :tracking-marker)
-                 (plist-put info :tracking-marker where))
-               (gptel--display-tool-calls calls info))
-              ((pred stringp)
-               (setq partial (concat partial resp))
-               ;; If tool use is pending, the agent isn't done, so we just
-               ;; accumulate output without printing it.  We print at the end.
-               (unless (plist-get info :tool-use)
-                 (delete-overlay ov)
-                 (when-let* ((transformer (plist-get info :transformer)))
-                   (setq partial (funcall transformer partial)))
-                 (funcall main-cb partial)))
-              ('abort
-               (delete-overlay ov)
-               (funcall main-cb
-                        (format "Error: Task \"%s\" was aborted by the user. \
-%s could not finish."
-                                description agent-type))))))))))
-
 ;;; Register tool call preview functions
-
 (pcase-dolist (`(,tool-name . ,setup-fn)
                `(("Write"     ,#'gptel-agent--write-file-preview-setup)
                  ("Eval"     ,#'gptel-agent--eval-elisp-preview-setup)
                  ("Bash"   ,#'gptel-agent--execute-bash-preview-setup)
                  ("Edit"     ,#'gptel-agent--edit-files-preview-setup)
-                 ("Insert" ,#'gptel-agent--insert-in-file-preview-setup)
-                 ("Agent"     ,#'gptel-agent--task-preview-setup)))
+                 ("Insert" ,#'gptel-agent--insert-in-file-preview-setup)))
   (setf (alist-get tool-name gptel--tool-preview-alist
                    nil nil #'equal)
         setup-fn))
@@ -1946,28 +1756,6 @@ How to use:
            :optional t
            :description "Args relevant to the skill, for your future reference"))
  :category "gptel-agent"
- :include t)
-
-(gptel-make-tool
- :name "Agent"
- :description "Launch a specialized agent to handle complex, multi-step tasks autonomously.  \
-Agents run independently and return results in one message.  \
-Use for open-ended searches, complex research, or when uncertain about finding results in first few tries."
- :function #'gptel-agent--task
- :args '(( :name "subagent_type"
-           :type string
-           :enum ["researcher" "introspector"]
-           :description "The type of specialized agent to use for this task")
-         ( :name "description"
-           :type string
-           :description "A short (3-5 word) description of the task")
-         ( :name "prompt"
-           :type "string"
-           :description "The detailed task for the agent to perform autonomously.  \
-Should include exactly what information the agent should return."))
- :category "gptel-agent"
- :async t
- :confirm t
  :include t)
 
 (provide 'gptel-agent-tools)
