@@ -325,87 +325,100 @@ its preview handlers run a second time."
   (let* ((info (gptel-fsm-info fsm))
          (context (plist-get info :context)))
     (with-current-buffer (plist-get info :buffer)
-      (when (and (plist-get context :main-cb)
-                 (or (memq (gptel-fsm-state fsm) '(ERRS ABRT))
-                     (not (plist-get info :tool-use))))
+      (when (plist-get gptel-agent--task-context :main-cb)
+        ;; cleanup overlays
         (gptel-agent--task-clear-confirmations fsm)
-        (when-let* ((ov (plist-get context :ov))) (delete-overlay ov))
-        (let ((callback (plist-get context :main-cb)))
-          (plist-put info :context nil)
+        (when-let* ((ov (plist-get gptel-agent--task-context :ov))) (delete-overlay ov))
+        ;; Send message and buffer cleanup so the buffer will function
+        ;; as regular gptel buffer
+        (let* ((callback (plist-get gptel-agent--task-context :main-cb))
+               (tracking-marker (plist-get info :tracking-marker))
+               ;; errors or aborted
+               (precomputed-output (plist-get gptel-agent--task-context :output))
+               (return-message
+                (if precomputed-output
+                    precomputed-output
+                  (concat
+                   (plist-get gptel-agent--task-context :output-prefix)
+                   ;; KLUDGE: tracking marker is set only when text
+                   ;; responses are inserted. No text response
+                   ;; inserted is treated as no response from
+                   ;; subagent.
+                   (if tracking-marker
+                       (buffer-substring-no-properties
+                        tracking-marker
+                        (save-excursion
+                          (goto-char tracking-marker)
+                          (text-property-search-backward 'gptel 'response t)
+                          (point)))
+                     "Empty response.")))))
           (setq gptel-agent--task-context nil)
           (condition-case err
               (save-excursion
-                (goto-char (or (plist-get info :tracking-marker)
+                (goto-char (or tracking-marker
                                (plist-get info :position)))
                 (run-hooks 'gptel-agent-task-complete-hook))
             (error
              (display-warning 'gptel-agent
                               (format "Task completion hook failed: %s"
                                       (error-message-string err)))))
-          (funcall callback
-                   (pcase (gptel-fsm-state fsm)
-                     ('ERRS (format "Error: Task failed: %S" (plist-get info :error)))
-                     ('ABRT "Error: Task was aborted by the user.")
-                     (_ (concat (plist-get context :output-prefix)
-                                (plist-get context :output))))))))))
+          (funcall callback return-message))))))
 
-(defun gptel-agent--task-response-handler (resp info &optional raw)
+(defun gptel-agent--task-response-handler (resp info &rest rest)
   "The response handler for `gptel-agent--task'.
 See `gptel-request' for the values for RESP INFO.
 
-RAW is passed to `gptel-curl--stream-insert-response' or
-`gptel--insert-response' depending on how response is delivered."
-  (let* ((context (plist-get info :context))
-         (parent-buffer (plist-get context :parent-buffer)))
-    (with-current-buffer (plist-get info :buffer)
-      ;; KLUDGE: to prevent the last tool-result get included, checking raw
-      ;; FIXME: Is this the only case where raw is non-nil?
-      (unless (or raw (eq resp t))
-        ;; No need to send back reasoning and tool results blocks.
-        ;; Clearing output to avoid inbetween responses to also
-        ;; get accumulated.
-        (plist-put context :output
-                   (if (stringp resp)
-                       (concat (plist-get context :output) resp)
-                     "")))
-      (if (eq (car-safe resp) 'tool-call)
-          (let* ((child-prompt (gptel--display-tool-calls (cdr resp) info))
-                 (child-ov
-                  (and (overlayp child-prompt)
-                       (car (cl-remove-if-not
-                             (lambda (ov) (memq child-prompt (overlay-get ov 'prompt)))
-                             (overlays-at (overlay-start child-prompt)))))))
-            (when (and child-ov (buffer-live-p parent-buffer))
-              (let ((display-info (copy-sequence info)))
-                ;; Setup the info for the parent to create the overlay
-                ;; in the correct place.
-                (plist-put display-info :buffer parent-buffer)
-                (plist-put display-info :position (plist-get context :parent-position))
-                (plist-put display-info :tracking-marker (plist-get context :parent-tracking-marker))
-                (plist-put context :confirmations (list child-ov))
-                ;; Core actions, including inspection, tear down the mirror.
-                (overlay-put child-ov 'previews
-                             (nconc (overlay-get child-ov 'previews)
-                                    (list (list #'gptel-agent--task-clear-confirmations
-                                                nil child-ov info))))
-                ;; TODO: Handle to simultanious agents requesting tool confirmations.
-                (let* ((parent-prompt (gptel--display-tool-calls (cdr resp) display-info))
-                       (parent-ov
-                        (and (overlayp parent-prompt)
-                             (with-current-buffer parent-buffer
-                               (car (cl-remove-if-not
-                                     (lambda (ov)
-                                       (memq parent-prompt (overlay-get ov 'prompt)))
-                                     (overlays-at (overlay-start parent-prompt))))))))
-                  (when parent-ov
-                    ;; Actions must update the child request, not its display copy.
-                    (overlay-put parent-ov 'info info)
-                    (overlay-put parent-ov 'keymap gptel-agent--task-confirmation-map)
-                    (plist-put context :confirmations (list child-ov parent-ov)))))))
-        (funcall (if (plist-get info :stream)
-                     #'gptel-curl--stream-insert-response
-                   #'gptel--insert-response)
-                 resp info raw)))))
+REST is passed to `gptel-curl--stream-insert-response' or
+`gptel--insert-response' when the response is not nil (error
+condition), `abort' or a tool call i.e., `(tool-call . <tool-calls>)."
+  (with-current-buffer (plist-get info :buffer)
+    (let* ((parent-buffer (plist-get gptel-agent--task-context :parent-buffer)))
+      (pcase resp
+        (`(tool-call . ,tool-calls)
+         (let* ((child-prompt (gptel--display-tool-calls (cdr resp) info))
+                (child-ov
+                 (and (overlayp child-prompt)
+                      (car (cl-remove-if-not
+                            (lambda (ov) (memq child-prompt (overlay-get ov 'prompt)))
+                            (overlays-at (overlay-start child-prompt)))))))
+           (when (and child-ov (buffer-live-p parent-buffer))
+             (let ((display-info (copy-sequence info)))
+               ;; Setup the info for the parent to create the overlay
+               ;; in the correct place.
+               (plist-put display-info :buffer parent-buffer)
+               (plist-put display-info :position (plist-get gptel-agent--task-context :parent-position))
+               (plist-put display-info :tracking-marker (plist-get gptel-agent--task-context :parent-tracking-marker))
+               (plist-put gptel-agent--task-context :confirmations (list child-ov))
+               ;; Core actions, including inspection, tear down the mirror.
+               (overlay-put child-ov 'previews
+                            (nconc (overlay-get child-ov 'previews)
+                                   (list (list #'gptel-agent--task-clear-confirmations
+                                               nil child-ov info))))
+               ;; TODO: Handle to simultanious agents requesting tool confirmations.
+               (let* ((parent-prompt (gptel--display-tool-calls (cdr resp) display-info))
+                      (parent-ov
+                       (and (overlayp parent-prompt)
+                            (with-current-buffer parent-buffer
+                              (car (cl-remove-if-not
+                                    (lambda (ov)
+                                      (memq parent-prompt (overlay-get ov 'prompt)))
+                                    (overlays-at (overlay-start parent-prompt))))))))
+                 (when parent-ov
+                   ;; Actions must update the child request, not its display copy.
+                   (overlay-put parent-ov 'info info)
+                   (overlay-put parent-ov 'keymap gptel-agent--task-confirmation-map)
+                   (plist-put gptel-agent--task-context :confirmations (list child-ov parent-ov))))))))
+        ('nil
+         (plist-put gptel-agent--task-context :output
+                    (format "Error: Task failed: %S"
+                            (plist-get info :error))))
+        ('abort
+         (plist-put gptel-agent--task-context :output
+                    "Error: Task was aborted by the user."))
+        (_ (apply (if (plist-get info :stream)
+                      #'gptel-curl--stream-insert-response
+                    #'gptel--insert-response)
+                  resp info rest))))))
 
 (defun gptel-agent--task (main-cb agent-type description prompt)
   "Run PROMPT as AGENT-TYPE in a chat buffer and return it through MAIN-CB.
@@ -447,7 +460,7 @@ DESCRIPTION labels the task in the parent buffer."
                         :parent-buffer parent-buffer
                         :parent-position parent-position
                         :parent-tracking-marker parent-tracking-marker
-                        :output ""
+                        :output nil
                         :output-prefix
                         (format "%s result for task: %s\n\n" (capitalize agent-type) description)))
       ;; context and callback get set in `gptel-agent--update-info'
