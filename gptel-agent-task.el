@@ -242,21 +242,17 @@ be used as a regular gptel conversation.")
 ;; below) will not do anything after the subagent has completed its
 ;; task.
 (defvar gptel-agent-send--handlers
-  `((WAIT ,#'gptel-agent--update-info ,#'gptel-agent--indicate-wait
-          ,#'gptel--handle-wait ,#'gptel--update-wait)
-    (TYPE ,#'gptel--handle-pre-insert)
-    (ERRS ,#'gptel--handle-error ,#'gptel--fsm-last
-          ,#'gptel-agent--task-finish)
-    (TPRE ,#'gptel--handle-token-usage ,#'gptel--handle-pre-tool
-          ,#'gptel--fsm-transition)
-    (TOOL ,#'gptel-agent--indicate-tool-call ,#'gptel--update-tool-call
-          ,#'gptel--handle-tool-use ,#'gptel--update-tool-ask)
-    (TRET ,#'gptel-agent--task-clear-confirmations
-          ,#'gptel--handle-post-tool ,#'gptel--handle-tool-result)
-    (TSTR ,#'gptel--handle-tool-steer)
-    (DONE ,#'gptel--handle-post-insert ,#'gptel--fsm-last
-          ,#'gptel-agent--task-finish)
-    (ABRT ,#'gptel--handle-abort ,#'gptel-agent--task-finish))
+  (let ((handlers (copy-tree gptel-send--handlers)))
+    (prog1 handlers
+      ;; Extra handlers for tool call overlay tracking and setting up callback
+      (push #'gptel-agent--indicate-wait (alist-get 'WAIT handlers))
+      (push #'gptel-agent--update-info (alist-get 'WAIT handlers))
+      (push #'gptel-agent--indicate-tool-call (alist-get 'TOOL handlers))
+      (push #'gptel-agent--task-clear-confirmations (alist-get 'TRET handlers))
+      ;; Handler for sending the final response back
+      (dolist (state '(DONE ERRS ABRT))
+        (nconc (alist-get state handlers)
+               (list #'gptel-agent--task-finish)))))
   "Send handlers with parent task indicators and subagent completion.")
 
 (defun gptel-agent--update-info (fsm)
