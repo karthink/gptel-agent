@@ -138,7 +138,10 @@ ARG-VALUES is a list: (type description prompt)"
 (defun gptel-agent--indicate-wait (fsm)
   "Display waiting indicator for agent task FSM."
   (when-let* ((info (gptel-fsm-info fsm))
-              (info-ov (plist-get (plist-get info :context) :ov))
+              (info-ov (plist-get
+                        (buffer-local-value 'gptel-agent--task-context
+                                            (plist-get info :buffer))
+                        :ov))
               (count (overlay-get info-ov 'count)))
     (run-at-time
      1.5 nil
@@ -159,7 +162,10 @@ ARG-VALUES is a list: (type description prompt)"
   "Display tool call indicator for agent task FSM."
   (when-let* ((info (gptel-fsm-info fsm))
               (tool-use (plist-get info :tool-use))
-              (ov (plist-get (plist-get info :context) :ov)))
+              (ov (plist-get
+                        (buffer-local-value 'gptel-agent--task-context
+                                            (plist-get info :buffer))
+                        :ov)))
     ;; Update overlay with tool calls
     (when (overlay-buffer ov)
       (let* ((task-msg (overlay-get ov 'msg))
@@ -265,17 +271,18 @@ treated as a regular gptel buffer."
   (let ((info (gptel-fsm-info fsm)))
     (with-current-buffer (plist-get info :buffer)
       (when gptel-agent--task-context
-        (plist-put info :callback #'gptel-agent--task-response-handler)
-        (plist-put info :context gptel-agent--task-context)))))
+        (plist-put info :callback #'gptel-agent--task-response-handler)))))
 
 (defun gptel-agent--task-clear-confirmations (fsm &optional core-overlay info)
   "Remove the confirmation displays belonging to FSM.
 If FSM is nil use INFO to collect context.  When called as a preview
 teardown, CORE-OVERLAY is being cleaned up by core and must not have
 its preview handlers run a second time."
-  (let* ((context (plist-get (or (and fsm (gptel-fsm-info fsm))
-                                 info)
-                             :context))
+  (let* ((context (buffer-local-value
+                   'gptel-agent--task-context
+                   (plist-get (or (and fsm (gptel-fsm-info fsm))
+                                  info)
+                              :buffer)))
          (confirmations (plist-get context :confirmations)))
     ;; Detach first: steering can reach TRET before core runs teardown.
     (when context (plist-put context :confirmations nil))
@@ -296,7 +303,11 @@ its preview handlers run a second time."
 (defun gptel-agent--task-confirmation-action (action)
   "Forward parent confirmation ACTION to the authoritative child."
   (let* ((info (get-char-property (point) 'info))
-         (child (car (plist-get (plist-get info :context) :confirmations))))
+         (child (car
+                 (plist-get
+                  (buffer-local-value 'gptel-agent--task-context
+                                      (plist-get info :buffer))
+                  :confirmations))))
     (when (and child (overlay-buffer child))
       (let ((calls (overlay-get child 'gptel-tool)))
         (with-current-buffer (plist-get info :buffer)
@@ -322,8 +333,7 @@ its preview handlers run a second time."
 
 (defun gptel-agent--task-finish (fsm)
   "Return the result of terminal FSM to the parent exactly once."
-  (let* ((info (gptel-fsm-info fsm))
-         (context (plist-get info :context)))
+  (let* ((info (gptel-fsm-info fsm)))
     (with-current-buffer (plist-get info :buffer)
       (when (plist-get gptel-agent--task-context :main-cb)
         ;; cleanup overlays
@@ -437,7 +447,7 @@ DESCRIPTION labels the task in the parent buffer."
     ;; Setting up to use `gptel-send' so the subagent buffer can be
     ;; used like a regular gptel buffer if request failed.
     (with-current-buffer sub-agent-buffer
-      (setq-local default-directory directory)
+      (setq default-directory directory)
       (gptel--apply-preset (append (list :include-reasoning nil :use-tools t :context nil)
                                    (and gptel-agent-preset
                                         (cl-etypecase gptel-agent-preset
