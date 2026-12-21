@@ -107,13 +107,54 @@ This is the default for `gptel-agent-task-buffer-function'."
                        (kill-buffer buf))
              do (setq gptel-agent--task-buffers
                       (delq buf gptel-agent--task-buffers))))
-  (gptel
-   (generate-new-buffer-name
-    (format "*%s-subagent-%s*"
-            (string-trim (buffer-name parent-buffer) "*" "*")
-            (incf (buffer-local-value
-                   'gptel-agent--task-buffer-count
-                   parent-buffer))))))
+
+  ;; Make sure killing parent buffer kills subagents.
+  (with-current-buffer parent-buffer
+    (add-hook 'kill-buffer-hook
+              (lambda ()
+                (dolist (buffer gptel-agent--task-buffers)
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      ;; The parent conversation doesn't need to be
+                      ;; informed of anything.
+                      (setq gptel-agent--task-context nil))
+                    (kill-buffer buffer))))
+              nil t))
+
+  ;; Subagent buffer getting killed should terminate the task if one exists.
+  (let ((task-buffer
+         (gptel
+          (generate-new-buffer-name
+           (format "*%s-subagent-%s*"
+                   (string-trim (buffer-name parent-buffer) "*" "*")
+                   (incf (buffer-local-value
+                          'gptel-agent--task-buffer-count
+                          parent-buffer)))))))
+    (with-current-buffer task-buffer
+      (add-hook 'kill-buffer-hook
+                (lambda ()
+                  (when-let* (gptel-agent--task-context
+                              (cb (plist-get gptel-agent--task-context :main-cb)))
+                    ;; FIXME: `gptel-agent--task-clear-confirmations'
+                    ;; and how its called can be simplified! The
+                    ;; finish function be called here instead of
+                    ;; duplicating its functionalities.
+                    (when gptel--fsm-last
+                      (gptel-agent--task-clear-confirmations gptel--fsm-last)
+                      (when-let* ((ov (plist-get gptel-agent--task-context :ov))) (delete-overlay ov))
+                      (condition-case err
+                          (save-excursion
+                            (let ((info (gptel-fsm-info gptel--fsm-last)))
+                              (goto-char
+                               (or (plist-get info :tracking-marker)
+                                   (plist-get info :position))))
+                            (run-hooks 'gptel-agent-task-complete-hook))
+                        (error
+                         (display-warning 'gptel-agent
+                                          (format "Task completion hook failed: %s"
+                                                  (error-message-string err))))))
+                    (funcall cb "Error: subagent task was interrupted")))))
+    task-buffer))
 
 (defun gptel-agent--task-preview-setup (arg-values _info)
   "Preview setup for Agent.
