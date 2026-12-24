@@ -440,6 +440,21 @@ A non-unique OLD-STR must not be replaced at all."
     (should (equal (gptel-agent-test-file-content file)
                    "alpha\nbeta\ngamma\n"))))
 
+;;;; WebFetch preview
+
+(ert-deftest gptel-agent-test-webfetch-preview ()
+  "Test that WebFetch registers a preview showing the full URL."
+  (let* ((url "https://example.com/path?query=1&very=long&token=abcdef0123456789")
+         (entry (cdr (assoc "WebFetch" gptel--tool-preview-alist))))
+    (should (consp entry))
+    (should (functionp (car-safe entry)))
+    (with-temp-buffer
+      (let ((ov (funcall (car entry) (list url) nil)))
+        (should (overlayp ov))
+        (should (string-match-p (regexp-quote url) (buffer-string)))
+        (should-not (seq-some (lambda (o) (eq (overlay-get o 'invisible) t))
+                              (overlays-in (point-min) (point-max))))))))
+
 (provide 'gptel-agent-test-tools)
 
 ;;; gptel-agent-test-tools.el ends here

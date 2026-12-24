@@ -415,6 +415,20 @@ COUNT is the number of results to return (default 5)."
     (funcall cb (apply #'concat (nreverse results)))))
 
 ;;;; Read URLs
+(defun gptel-agent--read-url-preview-setup (arg-values _info)
+  "Setup preview overlay for WebFetch tool call.
+
+ARG-VALUES is the list of arguments for the tool call."
+  (let ((url (car arg-values))
+        (from (point)) (inner-from))
+    (insert
+     "(" (propertize "WebFetch" 'font-lock-face 'font-lock-keyword-face) ")\n")
+    (setq inner-from (point))
+    (insert (or url "<missing url>") "\n\n")
+    (font-lock-append-text-property
+     inner-from (1- (point)) 'font-lock-face (gptel-agent--block-bg))
+    (gptel-agent--confirm-overlay from (point) t)))
+
 (defun gptel-agent--read-url (tool-cb url)
   "Fetch URL text and call TOOL-CB with it.
 
@@ -1556,7 +1570,8 @@ Error details: %S"
                  ("Bash"   ,#'gptel-agent--execute-bash-preview-setup)
                  ("Edit"     ,#'gptel-agent--edit-files-preview-setup)
                  ("Insert" ,#'gptel-agent--insert-in-file-preview-setup)
-                 ("Agent"     ,#'gptel-agent--task-preview-setup)))
+                 ("Agent"     ,#'gptel-agent--task-preview-setup)
+                 ("WebFetch"  ,#'gptel-agent--read-url-preview-setup)))
   (setf (alist-get tool-name gptel--tool-preview-alist
                    nil nil #'equal)
         setup-fn))
