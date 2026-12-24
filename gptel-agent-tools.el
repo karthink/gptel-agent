@@ -66,6 +66,15 @@ Default: 400 KB."
   :type 'integer
   :group 'gptel-agent)
 
+(defcustom gptel-agent-glob-max-sort-files 10000
+  "Maximum number of local `Glob' matches to stat and sort by mtime.
+
+When non-nil and `fd' returns more files than this limit, sorting is
+skipped to avoid blocking Emacs on very large directory trees."
+  :type '(choice (const :tag "Always sort" nil)
+                 (natnum :tag "File count cap"))
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-preset nil
   "gptel preset to apply when calling sub-agents.
 
@@ -1039,16 +1048,131 @@ MAX-LINES is the number of lines to keep, defaulting to 50."
       (insert (format "\n\n[Use Read tool with file_path=\"%s\" to view full results]"
                       temp-file)))))
 
+(defun gptel-agent--glob-escape-path (dir)
+  "Escape `fd' `--glob' metacharacters in DIR."
+  (replace-regexp-in-string "[][\\\\*?{}]" "\\\\\\&" (directory-file-name dir)))
+
+(defun gptel-agent--glob-find-fd ()
+  "Return the first available `fd' executable for `default-directory', or nil."
+  (or (executable-find "fd" t)
+      (executable-find "fdfind" t)))
+
+(defun gptel-agent--glob-sort-by-mtime (files)
+  "Return FILES sorted by modification time, newest first."
+  (mapcar #'cdr
+          (sort
+           (mapcar (lambda (file)
+                     (cons (or (file-attribute-modification-time
+                                (file-attributes file))
+                               0)
+                           file))
+                   files)
+           (lambda (a b) (time-less-p (car b) (car a))))))
+
+(defun gptel-agent--glob-fd (fd pattern full-path &optional depth)
+  "Find files matching PATTERN under FULL-PATH using FD executable.
+
+Returns matching file paths (newest first for local searches up to
+`gptel-agent-glob-max-sort-files') in the current buffer."
+  (let* ((norm-pat (replace-regexp-in-string "\\`\\(?:\\./\\)+" "" pattern))
+         (_ (when (string-empty-p norm-pat)
+              (error "Error: pattern must not be empty")))
+         (true-local-path (file-local-name (file-truename full-path)))
+         (has-slash (not (null (string-search "/" norm-pat))))
+         (fd-pat (cond
+                  ((not has-slash) norm-pat)
+                  ((file-name-absolute-p norm-pat) norm-pat)
+                  (t
+                   (let ((base (directory-file-name true-local-path)))
+                     (if (string= base "/")
+                         (concat "/" norm-pat)
+                       (concat (gptel-agent--glob-escape-path base) "/" norm-pat))))))
+         (args (delq nil
+                     (append
+                      (list "--color=never"
+                            "--type" "f"
+                            "--type" "l"
+                            "--hidden"
+                            "--no-ignore"
+                            "--ignore-case"
+                            "--glob"
+                            (and has-slash "--full-path")
+                            "--exclude" ".git"
+                            "--absolute-path"
+                            "--print0")
+                      (and depth (list "--max-depth" (number-to-string depth)))
+                      (list "--" fd-pat true-local-path))))
+         (err-file (make-temp-file "gptel-agent-glob-err-")))
+    (unwind-protect
+        (let ((exit-code (apply #'process-file fd nil (list t err-file) nil args)))
+          (if (/= exit-code 0)
+              (let ((stderr (with-temp-buffer
+                              (insert-file-contents err-file)
+                              (buffer-string))))
+                (erase-buffer)
+                (insert (format "Glob failed with exit code %d.\nSTDERR:\n%s"
+                                exit-code stderr)))
+            (let ((files (split-string (buffer-string) "\0" t)))
+              (unless (or (file-remote-p full-path)
+                          (and gptel-agent-glob-max-sort-files
+                               (> (length files) gptel-agent-glob-max-sort-files)))
+                (setq files (gptel-agent--glob-sort-by-mtime files)))
+              (erase-buffer)
+              (when files
+                (insert (string-join files "\n") "\n")))))
+      (when (file-exists-p err-file)
+        (delete-file err-file)))))
+
+(defun gptel-agent--glob-tree (tree pattern full-path &optional depth)
+  "Find files matching PATTERN under FULL-PATH using TREE executable."
+  (let* ((local-path (file-local-name full-path))
+         (args (append (list "-a" "-r" "-l" "-f" "-i" "-I" ".git"
+                             "--sort=mtime" "--ignore-case"
+                             "--prune" "-P" pattern local-path)
+                       (and (natnump depth)
+                            (list "-L" (number-to-string depth)))))
+         (exit-code (apply #'process-file tree nil t nil args)))
+    (when (/= exit-code 0)
+      (goto-char (point-min))
+      (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
+                      exit-code)))))
+
+(defun gptel-agent--glob-find (find pattern full-path &optional depth)
+  "Find files matching PATTERN under FULL-PATH using GNU FIND executable."
+  (let* ((local-path (file-local-name full-path))
+         (args (append (list "-L" local-path)
+                       (and (natnump depth)
+                            (list "-maxdepth" (number-to-string depth)))
+                       (list "(" "-name" ".git" ")" "-prune"
+                             "-o" "(" "-type" "f" "-iname" pattern
+                             "-printf" "%30T@\t%p\n" ")")))
+         (exit-code (apply #'process-file find nil t nil args)))
+    ;; find prints "%30T@\t%p\n" per match: drop diagnostics that
+    ;; leaked into stdout, sort by mtime newest first (the padded
+    ;; timestamp makes a lexicographic sort equivalent to a
+    ;; numeric one), then strip the timestamp field.
+    (when (> (buffer-size) 0)
+      (keep-lines "^[ 0-9.]+\t" (point-min) (point-max))
+      (sort-lines t (point-min) (point-max))
+      (goto-char (point-min))
+      (while (re-search-forward "^[ 0-9.]+\t" nil t)
+        (replace-match "")))
+    (when (/= exit-code 0)
+      (goto-char (point-min))
+      (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
+                      exit-code)))))
+
 (defun gptel-agent--glob (pattern &optional path depth)
-  "Find files matching PATTERN using `tree' or GNU find.
+  "Find files matching PATTERN using `fd', `tree', or GNU find.
 
-PATTERN is a case-insensitive glob pattern applied to file
-basenames, like \"*.el\".
+PATTERN is a case-insensitive glob pattern.  With `fd', supports
+`*', `?', `[...]', `{a,b}', and path patterns like `src/**/*.py'.
 PATH is the optional directory to search (defaults to current directory).
-DEPTH limits recursion depth when provided (non-negative integer).
+DEPTH limits recursion depth when provided (integer >= 1).
 
-Uses `tree' when available, falling back to GNU find.  Hidden files
-and directories are included; .git directories are skipped.
+Uses `fd' (or `fdfind') when available, falling back to `tree' and then
+GNU find.  Hidden and ignored files are included; .git directories are
+skipped.
 
 Returns a string listing matching files with full paths, sorted by
 modification time, newest first.  If the output is too large (>20000
@@ -1056,54 +1180,27 @@ chars), it writes the full results to a temporary file and returns a
 truncated version with instructions to use `Read' for the full
 contents.
 
-Raises an error if PATTERN is empty, PATH is not readable, or
-neither the `tree' nor the `find' executable is found."
-  (when (string-empty-p pattern)
+Raises an error if PATTERN is empty, DEPTH is invalid, PATH is not
+readable, or none of `fd', `tree', or `find' is found."
+  (when (or (not (stringp pattern)) (string-empty-p pattern))
     (error "Error: pattern must not be empty"))
-  (if path
-      (unless (and (file-readable-p path) (file-directory-p path))
-        (error "Error: path %s is not readable" path))
-    (setq path "."))
-  (let* ((use-tree (executable-find "tree" t))
-         (program (cond (use-tree "tree")
-                        ((executable-find "find" t) "find")
-                        (t (error "Error: Neither `tree` nor `find` \
-executable found.  This tool cannot be used"))))
-         (full-path (expand-file-name path)))
-    (with-temp-buffer
-      (let* ((local-path (file-local-name full-path))
-             (args
-              (if use-tree
-                  (let ((tree-args (list "-a" "-r" "-l" "-f" "-i" "-I" ".git"
-                                         "--sort=mtime" "--ignore-case"
-                                         "--prune" "-P" pattern local-path)))
-                    (if (natnump depth)
-                        (nconc tree-args
-                               (list "-L" (number-to-string depth)))
-                      tree-args))
-                (nconc
-                 (list "-L" local-path)
-                 (and (natnump depth)
-                      (list "-maxdepth" (number-to-string depth)))
-                 (list "(" "-name" ".git" ")" "-prune"
-                       "-o" "(" "-type" "f" "-iname" pattern
-                       "-printf" "%30T@\t%p\n" ")"))))
-             (exit-code (apply #'process-file program nil t nil args)))
-        (unless use-tree
-          ;; find prints "%30T@\t%p\n" per match: drop diagnostics that
-          ;; leaked into stdout, sort by mtime newest first (the padded
-          ;; timestamp makes a lexicographic sort equivalent to a
-          ;; numeric one), then strip the timestamp field.
-          (when (> (buffer-size) 0)
-            (keep-lines "^[ 0-9.]+\t" (point-min) (point-max))
-            (sort-lines t (point-min) (point-max))
-            (goto-char (point-min))
-            (while (re-search-forward "^[ 0-9.]+\t" nil t)
-              (replace-match ""))))
-        (when (/= exit-code 0)
-          (goto-char (point-min))
-          (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
-                          exit-code)))
+  (when (and depth (or (not (integerp depth)) (< depth 1)))
+    (error "Error: depth must be an integer >= 1"))
+  (let* ((dir (if (and (stringp path) (not (string-empty-p path))) path "."))
+         (full-path (expand-file-name dir)))
+    (unless (and (file-readable-p full-path) (file-directory-p full-path))
+      (error "Error: path %s is not readable" dir))
+    (let ((default-directory (file-name-as-directory full-path))
+          (fd (gptel-agent--glob-find-fd))
+          (tree (executable-find "tree" t))
+          (find (executable-find "find" t)))
+      (with-temp-buffer
+        (cond
+         (fd (gptel-agent--glob-fd fd pattern full-path depth))
+         (tree (gptel-agent--glob-tree tree pattern full-path depth))
+         (find (gptel-agent--glob-find find pattern full-path depth))
+         (t (error "Error: None of `fd`, `tree`, or `find` found.  This tool cannot be used")))
+        (gptel-agent--sanitize-buffer "Glob")
         (gptel-agent--truncate-buffer "glob")
         (buffer-string)))))
 
@@ -1808,11 +1905,15 @@ Consider using the more granular tools \"Insert\" or \"Edit\" first."
  :name "Glob"
  :description "Recursively find files matching a provided glob pattern.
 
-- Supports glob patterns like \"*.md\" or \"*test*.py\".
-  The glob applies to the basename of the file (with extension).
-- Does not support double wildcard \"**/*\".
-- Hidden files and directories are included, except `.git` directories,
+- Supports standard glob patterns: `*.md', `*test*.py', `*.{ts,tsx}',
+  `**/*.js', `src/**/*.py' (with `fd'; basename patterns only with
+  `tree'/`find' fallback).
+- Patterns without `/' match the basename at any depth; patterns containing
+  `/' match relative to `path' (or as an absolute path if starting with `/').
+- Hidden files and directories are included, except `.git' directories,
   which are always omitted.
+- When using `fd', lists regular files and symlinks without descending
+  into symlinked directories.
 - Returns matching file paths at all depths sorted by modification time.
   Limit the depth of the search by providing the `depth` argument.
 - When you are doing an open ended search that may require multiple rounds
@@ -1822,7 +1923,7 @@ Consider using the more granular tools \"Insert\" or \"Edit\" first."
  :function #'gptel-agent--glob
  :args '(( :name "pattern"
            :type string
-           :description "Glob pattern to match, for example \"*.el\". Must not be empty.
+           :description "Glob pattern to match, for example \"*.el\", \"*.{ts,tsx}\", or \"src/**/*.py\". Must not be empty.
 Use \"*\" to list all files in a directory.")
          ( :name "path"
            :type string

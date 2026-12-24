@@ -205,40 +205,54 @@ Below the size threshold in KB, the file is read as usual."
 
 ;;;; Glob tool
 
-(defvar gptel-agent-test-glob-force-find nil
-  "If non-nil, `gptel-agent-test-glob-invoke' forces the find branch.")
+(defvar gptel-agent-test-glob-force-backend nil
+  "When non-nil, force `gptel-agent-test-glob-invoke' to use this backend.
+Without stubbing `executable-find', machines with `fd' installed would
+only ever exercise the `fd' branch and skip testing `tree' or `find'.
+Accepted values are \"fd\", \"tree\", or \"find\".")
 
 (defun gptel-agent-test-glob-invoke (pattern &optional depth path)
-  "Call `gptel-agent--glob' with PATTERN, DEPTH and PATH.
-PATH defaults to `default-directory'.  If
-`gptel-agent-test-glob-force-find' is non-nil, stub `executable-find'
-so that \"tree\" resolves to nil, forcing the find code path."
-  (let ((path (or path default-directory)))
-    (if (and gptel-agent-test-glob-force-find
-             (executable-find "find" t))
-        (let ((find-path (executable-find "find" t)))
-          (cl-letf (((symbol-function 'executable-find)
-                     (lambda (command &optional _remote)
-                       (and (string= command "find") find-path))))
-            (gptel-agent--glob pattern path depth)))
+  "Call `gptel-agent--glob' with PATTERN, DEPTH, and PATH.
+PATH defaults to `default-directory'.  When
+`gptel-agent-test-glob-force-backend' is non-nil, stub
+`executable-find' so that only that backend resolves."
+  (let* ((path (or path default-directory))
+         (forced gptel-agent-test-glob-force-backend)
+         (exe (cond
+               ((string= forced "fd") (gptel-agent--glob-find-fd))
+               (forced (executable-find forced t)))))
+    (if exe
+        (cl-letf (((symbol-function 'executable-find)
+                   (lambda (command &optional _remote)
+                     (cond
+                      ((string= forced "fd")
+                       (and (member command '("fd" "fdfind"))
+                            (string= command (file-name-nondirectory exe))
+                            exe))
+                      ((string= command forced) exe)))))
+          (gptel-agent--glob pattern path depth))
       (gptel-agent--glob pattern path depth))))
 
 (defmacro gptel-agent-test-deftest-glob (name docstring &rest body)
-  "Define ERT tests NAME-tree and NAME-find, both running BODY.
-Each variant skips itself when the corresponding executable is
-missing; the find variant additionally stubs `executable-find' to
-force the find branch of `gptel-agent--glob' even when `tree' is
-installed."
+  "Define ERT tests NAME-fd, NAME-tree, and NAME-find, each running BODY.
+Each variant skips itself when the corresponding executable is missing
+and stubs `executable-find' so only that backend is exercised."
   (declare (indent 1) (doc-string 2))
   `(progn
+     (ert-deftest ,(intern (concat (symbol-name name) "-fd")) ()
+       ,(concat docstring "  Exercises the `fd' branch.")
+       (skip-unless (gptel-agent--glob-find-fd))
+       (let ((gptel-agent-test-glob-force-backend "fd"))
+         ,@body))
      (ert-deftest ,(intern (concat (symbol-name name) "-tree")) ()
        ,docstring
        (skip-unless (executable-find "tree"))
-       ,@body)
+       (let ((gptel-agent-test-glob-force-backend "tree"))
+         ,@body))
      (ert-deftest ,(intern (concat (symbol-name name) "-find")) ()
        ,(concat docstring "  Exercises the `find' branch.")
        (skip-unless (executable-find "find"))
-       (let ((gptel-agent-test-glob-force-find t))
+       (let ((gptel-agent-test-glob-force-backend "find"))
          ,@body))))
 
 (defun gptel-agent-test-glob-fixture ()
@@ -343,25 +357,115 @@ The path argument is rejected before any external program runs."
       (should (string-match-p "Stored in:" result)))))
 
 (ert-deftest gptel-agent-test-glob-branches-agree ()
-  "Test that the tree and find branches return the same file set."
-  (skip-unless (and (executable-find "tree") (executable-find "find")))
+  "Test that available glob backends (fd, tree, find) return the same file set."
+  (let ((available (delq nil (list (and (gptel-agent--glob-find-fd) "fd")
+                                   (and (executable-find "tree") "tree")
+                                   (and (executable-find "find") "find")))))
+    (skip-unless (>= (length available) 2))
+    (gptel-agent-test-with-temp-dir
+      (gptel-agent-test-glob-fixture)
+      (let* ((true-dir (file-truename temp-dir))
+             (paths
+              (lambda (result)
+                (sort
+                 (delq nil (mapcar
+                            (lambda (line)
+                              (and (string-prefix-p true-dir (file-truename line))
+                                   (file-regular-p line)
+                                   (file-truename line)))
+                            (split-string result "\n" t)))
+                 #'string<)))
+             (results (mapcar
+                       (lambda (backend)
+                         (let ((gptel-agent-test-glob-force-backend backend))
+                           (funcall paths (gptel-agent-test-glob-invoke "*.txt"))))
+                       available)))
+        (should (car results))
+        (dolist (res (cdr results))
+          (should (equal (car results) res)))))))
+
+(ert-deftest gptel-agent-test-glob-fd-path-brace-and-dash ()
+  "Test fd path globs, brace expansion, leading dashes, and metachar dirs."
+  (skip-unless (gptel-agent--glob-find-fd))
   (gptel-agent-test-with-temp-dir
-    (gptel-agent-test-glob-fixture)
-    (let* ((tree-result (gptel-agent-test-glob-invoke "*.txt"))
-           (find-result (let ((gptel-agent-test-glob-force-find t))
-                          (gptel-agent-test-glob-invoke "*.txt")))
-           (paths
-            (lambda (result)
-              (sort
-               (delq nil (mapcar
-                          (lambda (line)
-                            (and (string-prefix-p temp-dir line)
-                                 (file-regular-p line)
-                                 line))
-                          (split-string result "\n")))
-               #'string<))))
-      (should (equal (funcall paths tree-result)
-                     (funcall paths find-result))))))
+    (let ((dir (expand-file-name "dir[1]" temp-dir)))
+      (make-directory (expand-file-name "src/nested" dir) t)
+      (make-directory (expand-file-name "other/src" dir) t)
+      (dolist (f '("-dash.txt" "app.ts" "view.tsx" "a.txt"
+                   "src/app.py" "src/nested/util.py" "other/src/other.py"))
+        (write-region "" nil (expand-file-name f dir)))
+      (let ((gptel-agent-test-glob-force-backend "fd"))
+        (let ((ts (gptel-agent-test-glob-invoke "*.{ts,tsx}" nil dir)))
+          (should (string-match-p "/app\\.ts\n" ts))
+          (should (string-match-p "/view\\.tsx\n" ts))
+          (should-not (string-match-p "a\\.txt" ts)))
+        (should (string-match-p "/-dash\\.txt\n"
+                                (gptel-agent-test-glob-invoke "-dash*" nil dir)))
+        (let ((anchored (gptel-agent-test-glob-invoke "src/*.py" nil dir)))
+          (should (string-match-p "/src/app\\.py\n" anchored))
+          (should-not (string-match-p "util\\.py" anchored))
+          (should-not (string-match-p "other\\.py" anchored)))
+        (let ((deep (gptel-agent-test-glob-invoke "./src/**/*.py" nil dir)))
+          (should (string-match-p "/src/app\\.py\n" deep))
+          (should (string-match-p "/src/nested/util\\.py\n" deep))
+          (should-not (string-match-p "other\\.py" deep)))
+        (let ((link (expand-file-name "ws-link" temp-dir)))
+          (make-symbolic-link dir link)
+          (should (string-match-p "/src/app\\.py\n"
+                                  (gptel-agent-test-glob-invoke "src/*.py" nil link))))))))
+
+(ert-deftest gptel-agent-test-glob-fd-ignore-and-symlinks ()
+  "Test fd includes gitignored files, omits .git, and does not descend symlinks."
+  (skip-unless (gptel-agent--glob-find-fd))
+  (gptel-agent-test-with-temp-dir
+    (make-directory ".git")
+    (make-directory "ignored_dir")
+    (make-directory "target_dir")
+    (write-region "ignored_dir/\n" nil ".gitignore")
+    (write-region "" nil "a.txt")
+    (write-region "" nil ".git/config")
+    (write-region "" nil "ignored_dir/gen.txt")
+    (write-region "" nil "target_dir/inside.txt")
+    (make-symbolic-link (expand-file-name "a.txt") (expand-file-name "link.txt"))
+    (make-symbolic-link (expand-file-name "target_dir") (expand-file-name "dirlink"))
+    (make-symbolic-link temp-dir (expand-file-name "loop"))
+    (let ((gptel-agent-test-glob-force-backend "fd"))
+      (should (string-match-p "ignored_dir/gen\\.txt\n"
+                              (gptel-agent-test-glob-invoke "*.txt")))
+      (should-not (string-match-p "\\.git/config"
+                                  (gptel-agent-test-glob-invoke "config")))
+      (let ((all (gptel-agent-test-glob-invoke "*")))
+        (should (string-match-p "/link\\.txt\n" all))
+        (should (string-match-p "/dirlink\n" all))
+        (should-not (string-match-p "/dirlink/inside\\.txt" all))
+        (should-not (string-match-p "/loop/" all))))))
+
+(ert-deftest gptel-agent-test-glob-fd-escape-path ()
+  "Test escaping all fd glob metacharacters in directory paths."
+  (should (equal (gptel-agent--glob-escape-path "/tmp/dir[1]{a,b}*?\\x/")
+                 "/tmp/dir\\[1\\]\\{a,b\\}\\*\\?\\\\x"))
+  (skip-unless (gptel-agent--glob-find-fd))
+  (gptel-agent-test-with-temp-dir
+    (let ((gptel-agent-test-glob-force-backend "fd"))
+      (dolist (dirname '("dir[1]" "dir{a,b}" "dir*" "dir?" "dir\\x"))
+        (let ((dir (expand-file-name dirname temp-dir))
+              (sibling (expand-file-name "dir1" temp-dir)))
+          (make-directory (expand-file-name "src" dir) t)
+          (make-directory (expand-file-name "src" sibling) t)
+          (write-region "" nil (expand-file-name "src/target.py" dir))
+          (write-region "" nil (expand-file-name "src/decoy.py" sibling))
+          (let ((res (gptel-agent-test-glob-invoke "src/*.py" nil dir)))
+            (should (string-match-p (regexp-quote (expand-file-name "src/target.py" (file-truename dir)))
+                                    res))
+            (should-not (string-match-p "decoy\\.py" res))))))))
+
+(ert-deftest gptel-agent-test-glob-fd-validation ()
+  "Test validation of normalized empty patterns and invalid depth."
+  (skip-unless (gptel-agent--glob-find-fd))
+  (gptel-agent-test-with-temp-dir
+    (let ((gptel-agent-test-glob-force-backend "fd"))
+      (should-error (gptel-agent-test-glob-invoke "./") :type 'error)
+      (should-error (gptel-agent-test-glob-invoke "*" 0) :type 'error))))
 
 ;;;; Edit tool
 
