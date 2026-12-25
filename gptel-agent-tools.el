@@ -45,6 +45,7 @@
 (require 'gptel)
 (require 'eww)
 (require 'url-http)
+(require 'url-parse)
 (require 'mail-utils)
 (eval-when-compile (require 'cl-lib))
 
@@ -64,6 +65,37 @@ the entire file and requires a line range.
 
 Default: 400 KB."
   :type 'integer
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-webfetch-backend 'url
+  "Backend used by the \"WebFetch\" tool for non-YouTube URLs.
+
+- `url': use Emacs's built-in `url-retrieve' and `shr' (default).
+- `ax': use the external `ax' CLI; fail closed if unavailable.
+- `auto': use `ax' when available, falling back to `url'."
+  :type '(choice (const :tag "Built-in url-retrieve + shr" url)
+                 (const :tag "ax CLI (fail closed if missing)" ax)
+                 (const :tag "ax CLI with url fallback" auto))
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-webfetch-ax-executable "ax"
+  "Executable name or path for `ax' when used by \"WebFetch\"."
+  :type 'string
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-webfetch-ax-timeout 30
+  "Maximum request duration in seconds passed to `ax' `--max-time'."
+  :type 'natnum
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-webfetch-ax-max-bytes (* 5 1024 1024)
+  "Maximum response body bytes passed to `ax' `--max-bytes' (default 5 MiB)."
+  :type 'natnum
+  :group 'gptel-agent)
+
+(defcustom gptel-agent-webfetch-ax-no-cache nil
+  "When non-nil, pass `--no-cache' so `ax' never reads or writes its disk cache."
+  :type 'boolean
   :group 'gptel-agent)
 
 (defcustom gptel-agent-preset nil
@@ -415,49 +447,180 @@ COUNT is the number of results to return (default 5)."
     (funcall cb (apply #'concat (nreverse results)))))
 
 ;;;; Read URLs
+(defun gptel-agent--valid-http-url-p (url)
+  "Return non-nil when URL is a syntactically valid `http://' or `https://' URL."
+  (when-let* (((stringp url))
+              ((not (string-empty-p url)))
+              ((not (string-match-p "[[:space:][:cntrl:]]" url)))
+              (parsed (url-generic-parse-url url))
+              (scheme (url-type parsed))
+              (host (url-host parsed)))
+    (and (member (downcase scheme) '("http" "https"))
+         (not (string-empty-p host)))))
+
+(defun gptel-agent--webfetch-ax-exe ()
+  "Return the resolved `ax' executable path, or nil if unavailable."
+  (when-let* ((exe gptel-agent-webfetch-ax-executable)
+              ((stringp exe))
+              ((not (string-empty-p exe))))
+    (executable-find exe)))
+
+(defun gptel-agent--format-ax-success (stdout-buf stderr-text)
+  "Format successful `ax' output from STDOUT-BUF and STDERR-TEXT."
+  (with-current-buffer stdout-buf
+    (gptel-agent--sanitize-buffer "WebFetch")
+    (unless (string-empty-p stderr-text)
+      (goto-char (point-max))
+      (unless (or (bobp) (eq (char-before) ?\n))
+        (insert "\n"))
+      (unless (bobp) (insert "\n"))
+      (insert stderr-text "\n"))
+    (gptel-agent--truncate-buffer "webfetch")
+    (let ((out (buffer-string)))
+      (if (string-empty-p (string-trim out))
+          "[WebFetch: empty response]"
+        out))))
+
+(defun gptel-agent--format-ax-error (stdout-buf stderr-text event)
+  "Format failed `ax' output from STDOUT-BUF, STDERR-TEXT, and process EVENT."
+  (let ((stdout-text
+         (if (buffer-live-p stdout-buf)
+             (with-current-buffer stdout-buf
+               (gptel-agent--sanitize-buffer "WebFetch")
+               (string-trim (buffer-string)))
+           "")))
+    (string-join
+     (delq nil
+           (list (format "Error: WebFetch failed (%s)" (string-trim event))
+                 (and (not (string-empty-p stderr-text)) stderr-text)
+                 (and (not (string-empty-p stdout-text)) stdout-text)))
+     "\n")))
+
+(defun gptel-agent--read-url-ax (tool-cb url exe)
+  "Fetch URL asynchronously via `ax' executable EXE and pass result to TOOL-CB."
+  (let* ((timeout-secs gptel-agent-webfetch-ax-timeout)
+         (args (append (list "--md"
+                             "--max-time" (number-to-string timeout-secs)
+                             "--max-bytes" (number-to-string gptel-agent-webfetch-ax-max-bytes))
+                       (and gptel-agent-webfetch-ax-no-cache '("--no-cache"))
+                       (list "--" url)))
+         (stdout-buf (generate-new-buffer " *gptel-agent-ax-stdout*"))
+         (stderr-buf (generate-new-buffer " *gptel-agent-ax-stderr*"))
+         (done nil)
+         (timed-out nil)
+         (watchdog nil)
+         (finish
+          (lambda (result)
+            (unless done
+              (setq done t)
+              (when (timerp watchdog) (cancel-timer watchdog))
+              (when (buffer-live-p stdout-buf) (kill-buffer stdout-buf))
+              (when (buffer-live-p stderr-buf) (kill-buffer stderr-buf))
+              (funcall tool-cb result))))
+         (sentinel
+          (lambda (process event)
+            (when (and (not done)
+                       (memq (process-status process) '(exit signal)))
+              (let ((stderr-text
+                     (if (buffer-live-p stderr-buf)
+                         (with-current-buffer stderr-buf
+                           (string-trim (buffer-string)))
+                       "")))
+                (funcall finish
+                         (cond
+                          (timed-out
+                           (format "Error: WebFetch timed out after %d seconds."
+                                   timeout-secs))
+                          ((and (eq (process-status process) 'exit)
+                                (zerop (process-exit-status process)))
+                           (gptel-agent--format-ax-success stdout-buf stderr-text))
+                          (t
+                           (gptel-agent--format-ax-error
+                            stdout-buf stderr-text event)))))))))
+    (condition-case err
+        (let* ((default-directory (file-name-as-directory (expand-file-name "~/")))
+               (proc (make-process
+                      :name "gptel-agent-ax"
+                      :buffer stdout-buf
+                      :stderr stderr-buf
+                      :command (cons exe args)
+                      :connection-type 'pipe
+                      :coding '(utf-8-unix . utf-8-unix)
+                      :noquery t
+                      :sentinel sentinel)))
+          (setq watchdog
+                (run-at-time
+                 (+ timeout-secs 5) nil
+                 (lambda ()
+                   (when (and (not done) (process-live-p proc))
+                     (setq timed-out t)
+                     (delete-process proc)))))
+          proc)
+      (error
+       (funcall finish (format "Error: WebFetch failed to start `ax': %s"
+                               (error-message-string err)))))))
+
+(defun gptel-agent--read-url-emacs (tool-cb url)
+  "Fetch URL text using Emacs `url-retrieve' + `shr' and call TOOL-CB."
+  (gptel-agent--fetch-with-timeout
+   url
+   (lambda (cb)
+     (condition-case errdata
+         (let ((body-start (if url-http-end-of-headers
+                               (save-excursion
+                                 (goto-char url-http-end-of-headers)
+                                 (point))
+                             (goto-char (point-min)) (forward-paragraph)
+                             (point)))
+               (ctype (and url-http-end-of-headers
+                           (save-excursion
+                             (goto-char (point-min))
+                             (mail-fetch-field "content-type")))))
+           ;; Bare NUL scan: the body is parsed as HTML below when not binary.
+           (if (save-excursion (goto-char body-start)
+                               (skip-chars-forward "^\0")
+                               (not (eobp)))
+               (funcall
+                cb (concat "[WebFetch: binary content"
+                           (and ctype ;Header values are untrusted bytes and bypass libxml2
+                                (format " (%s)" (replace-regexp-in-string
+                                                 "[^[:ascii:]]" "?" ctype)))
+                           " at URL.  Use the Bash tool with curl(1) or \
+wget(1) to download it, then inspect it with file(1), strings(1), \
+pdftotext(1) or base64(1)]"))
+             ;; NOTE: libxml2 replaces unencodable chars with placeholders
+             (let ((dom (libxml-parse-html-region body-start (point-max))))
+               (with-temp-buffer
+                 (eww-score-readability dom)
+                 (shr-insert-document (eww-highest-readability dom))
+                 (funcall cb (buffer-substring-no-properties
+                              (point-min) (point-max)))))))
+       (error (funcall cb (format "Error: Request failed with error data:\n%S"
+                                  errdata)))))
+   tool-cb (format "Fetch for \"%s\"" url)))
+
 (defun gptel-agent--read-url (tool-cb url)
   "Fetch URL text and call TOOL-CB with it.
 
 If URL is a YouTube video, fetch the video description and transcript
-instead."
-  (if-let ((video-id (gptel-agent--yt-video-id url)))
-      (gptel-agent--yt-fetch-watch-page tool-cb video-id)
-    (gptel-agent--fetch-with-timeout
-     url
-     (lambda (cb)
-       (condition-case errdata
-           (let ((body-start (if url-http-end-of-headers
-                                 (save-excursion
-                                   (goto-char url-http-end-of-headers)
-                                   (point))
-                               (goto-char (point-min)) (forward-paragraph)
-                               (point)))
-                 (ctype (and url-http-end-of-headers
-                             (save-excursion
-                               (goto-char (point-min))
-                               (mail-fetch-field "content-type")))))
-             ;; Bare NUL scan: the body is parsed as HTML below when not binary.
-             (if (save-excursion (goto-char body-start)
-                                 (skip-chars-forward "^\0")
-                                 (not (eobp)))
-                 (funcall
-                  cb (concat "[WebFetch: binary content"
-                             (and ctype ;Header values are untrusted bytes and bypass libxml2
-                                  (format " (%s)" (replace-regexp-in-string
-                                                   "[^[:ascii:]]" "?" ctype)))
-                             " at URL.  Use the Bash tool with curl(1) or \
-wget(1) to download it, then inspect it with file(1), strings(1), \
-pdftotext(1) or base64(1)]"))
-               ;; NOTE: libxml2 replaces unencodable chars with placeholders
-               (let ((dom (libxml-parse-html-region body-start (point-max))))
-                 (with-temp-buffer
-                   (eww-score-readability dom)
-                   (shr-insert-document (eww-highest-readability dom))
-                   (funcall cb (buffer-substring-no-properties
-                                (point-min) (point-max)))))))
-         (error (funcall cb (format "Error: Request failed with error data:\n%S"
-                                    errdata)))))
-     tool-cb (format "Fetch for \"%s\"" url))))
+instead.  Otherwise dispatch according to `gptel-agent-webfetch-backend'."
+  (let* ((video-id (and (stringp url) (gptel-agent--yt-video-id url)))
+         (use-ax (and (not video-id) (memq gptel-agent-webfetch-backend '(ax auto))))
+         (valid-url (and use-ax (gptel-agent--valid-http-url-p url)))
+         (ax-exe (and valid-url (gptel-agent--webfetch-ax-exe))))
+    (cond
+     (video-id
+      (gptel-agent--yt-fetch-watch-page tool-cb video-id))
+     ((and use-ax (not valid-url))
+      (funcall tool-cb
+               (format "Error: WebFetch requires a valid http(s) URL (got %S)" url)))
+     (ax-exe
+      (gptel-agent--read-url-ax tool-cb url ax-exe))
+     ((eq gptel-agent-webfetch-backend 'ax)
+      (funcall tool-cb
+               "Error: WebFetch unavailable (`ax' executable not found on PATH)"))
+     (t
+      (gptel-agent--read-url-emacs tool-cb url)))))
 
 ;;;; Fetch youtube transcript
 (defun gptel-agent--yt-video-id (url)
