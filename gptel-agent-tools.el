@@ -93,6 +93,11 @@ Default: 400 KB."
   :type 'natnum
   :group 'gptel-agent)
 
+(defcustom gptel-agent-webfetch-ax-no-cache nil
+  "When non-nil, pass `--no-cache' so `ax' never reads or writes its disk cache."
+  :type 'boolean
+  :group 'gptel-agent)
+
 (defcustom gptel-agent-preset nil
   "gptel preset to apply when calling sub-agents.
 
@@ -494,10 +499,11 @@ COUNT is the number of results to return (default 5)."
 (defun gptel-agent--read-url-ax (tool-cb url exe)
   "Fetch URL asynchronously via `ax' executable EXE and pass result to TOOL-CB."
   (let* ((timeout-secs gptel-agent-webfetch-ax-timeout)
-         (args (list "--md"
-                     "--max-time" (number-to-string timeout-secs)
-                     "--max-bytes" (number-to-string gptel-agent-webfetch-ax-max-bytes)
-                     "--" url))
+         (args (append (list "--md"
+                             "--max-time" (number-to-string timeout-secs)
+                             "--max-bytes" (number-to-string gptel-agent-webfetch-ax-max-bytes))
+                       (and gptel-agent-webfetch-ax-no-cache '("--no-cache"))
+                       (list "--" url)))
          (stdout-buf (generate-new-buffer " *gptel-agent-ax-stdout*"))
          (stderr-buf (generate-new-buffer " *gptel-agent-ax-stderr*"))
          (done nil)
