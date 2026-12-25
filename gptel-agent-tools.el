@@ -444,21 +444,58 @@ COUNT is the number of results to return (default 5)."
 ;;;; Read URLs
 (defun gptel-agent--valid-http-url-p (url)
   "Return non-nil when URL is a syntactically valid `http://' or `https://' URL."
-  (and (stringp url)
-       (not (string-empty-p url))
-       (not (string-match-p "[[:space:][:cntrl:]]" url))
-       (let* ((parsed (url-generic-parse-url url))
-              (scheme (and parsed (url-type parsed)))
-              (host (and parsed (url-host parsed))))
-         (and (stringp scheme)
-              (member (downcase scheme) '("http" "https"))
-              (stringp host)
-              (not (string-empty-p host))))))
+  (when-let* (((stringp url))
+              ((not (string-empty-p url)))
+              ((not (string-match-p "[[:space:][:cntrl:]]" url)))
+              (parsed (url-generic-parse-url url))
+              (scheme (url-type parsed))
+              (host (url-host parsed)))
+    (and (member (downcase scheme) '("http" "https"))
+         (not (string-empty-p host)))))
+
+(defun gptel-agent--webfetch-ax-exe ()
+  "Return the resolved `ax' executable path, or nil if unavailable."
+  (when-let* ((exe gptel-agent-webfetch-ax-executable)
+              ((stringp exe))
+              ((not (string-empty-p exe))))
+    (executable-find exe)))
+
+(defun gptel-agent--format-ax-success (stdout-buf stderr-text)
+  "Format successful `ax' output from STDOUT-BUF and STDERR-TEXT."
+  (with-current-buffer stdout-buf
+    (gptel-agent--sanitize-buffer "WebFetch")
+    (unless (string-empty-p stderr-text)
+      (goto-char (point-max))
+      (unless (or (bobp) (eq (char-before) ?\n))
+        (insert "\n"))
+      (unless (bobp) (insert "\n"))
+      (insert stderr-text "\n"))
+    (gptel-agent--truncate-buffer "webfetch")
+    (let ((out (buffer-string)))
+      (if (string-empty-p (string-trim out))
+          "[WebFetch: empty response]"
+        out))))
+
+(defun gptel-agent--format-ax-error (stdout-buf stderr-text event)
+  "Format failed `ax' output from STDOUT-BUF, STDERR-TEXT, and process EVENT."
+  (let ((stdout-text
+         (if (buffer-live-p stdout-buf)
+             (with-current-buffer stdout-buf
+               (gptel-agent--sanitize-buffer "WebFetch")
+               (string-trim (buffer-string)))
+           "")))
+    (string-join
+     (delq nil
+           (list (format "Error: WebFetch failed (%s)" (string-trim event))
+                 (and (not (string-empty-p stderr-text)) stderr-text)
+                 (and (not (string-empty-p stdout-text)) stdout-text)))
+     "\n")))
 
 (defun gptel-agent--read-url-ax (tool-cb url exe)
   "Fetch URL asynchronously via `ax' executable EXE and pass result to TOOL-CB."
-  (let* ((args (list "--md"
-                     "--max-time" (number-to-string gptel-agent-webfetch-ax-timeout)
+  (let* ((timeout-secs gptel-agent-webfetch-ax-timeout)
+         (args (list "--md"
+                     "--max-time" (number-to-string timeout-secs)
                      "--max-bytes" (number-to-string gptel-agent-webfetch-ax-max-bytes)
                      "--" url))
          (stdout-buf (generate-new-buffer " *gptel-agent-ax-stdout*"))
@@ -466,74 +503,45 @@ COUNT is the number of results to return (default 5)."
          (done nil)
          (timed-out nil)
          (watchdog nil)
-         (timeout-secs gptel-agent-webfetch-ax-timeout)
          (finish
           (lambda (result)
             (unless done
               (setq done t)
-              (when (timerp watchdog)
-                (cancel-timer watchdog))
-              (when (buffer-live-p stdout-buf)
-                (kill-buffer stdout-buf))
-              (when (buffer-live-p stderr-buf)
-                (kill-buffer stderr-buf))
-              (funcall tool-cb result)))))
+              (when (timerp watchdog) (cancel-timer watchdog))
+              (when (buffer-live-p stdout-buf) (kill-buffer stdout-buf))
+              (when (buffer-live-p stderr-buf) (kill-buffer stderr-buf))
+              (funcall tool-cb result))))
+         (sentinel
+          (lambda (process event)
+            (when (and (not done)
+                       (memq (process-status process) '(exit signal)))
+              (let ((stderr-text
+                     (if (buffer-live-p stderr-buf)
+                         (with-current-buffer stderr-buf
+                           (string-trim (buffer-string)))
+                       "")))
+                (funcall finish
+                         (cond
+                          (timed-out
+                           (format "Error: WebFetch timed out after %d seconds."
+                                   timeout-secs))
+                          ((and (eq (process-status process) 'exit)
+                                (zerop (process-exit-status process)))
+                           (gptel-agent--format-ax-success stdout-buf stderr-text))
+                          (t
+                           (gptel-agent--format-ax-error
+                            stdout-buf stderr-text event)))))))))
     (condition-case err
         (let* ((default-directory (file-name-as-directory (expand-file-name "~/")))
-               (proc
-                (make-process
-                 :name "gptel-agent-ax"
-                 :buffer stdout-buf
-                 :stderr stderr-buf
-                 :command (cons exe args)
-                 :connection-type 'pipe
-                 :coding '(utf-8-unix . utf-8-unix)
-                 :noquery t
-                 :sentinel
-                 (lambda (process event)
-                   (when (and (not done)
-                              (memq (process-status process) '(exit signal)))
-                     (let ((stderr-text
-                            (if (buffer-live-p stderr-buf)
-                                (with-current-buffer stderr-buf
-                                  (string-trim (buffer-string)))
-                              "")))
-                       (cond
-                        (timed-out
-                         (funcall finish
-                                  (format "Error: WebFetch timed out after %d seconds."
-                                          timeout-secs)))
-                        ((and (eq (process-status process) 'exit)
-                              (zerop (process-exit-status process)))
-                         (funcall finish
-                                  (with-current-buffer stdout-buf
-                                    (gptel-agent--sanitize-buffer "WebFetch")
-                                    (unless (string-empty-p stderr-text)
-                                      (goto-char (point-max))
-                                      (unless (or (bobp) (eq (char-before) ?\n))
-                                        (insert "\n"))
-                                      (unless (bobp) (insert "\n"))
-                                      (insert stderr-text "\n"))
-                                    (gptel-agent--truncate-buffer "webfetch")
-                                    (let ((out (buffer-string)))
-                                      (if (string-empty-p (string-trim out))
-                                          "[WebFetch: empty response]"
-                                        out)))))
-                        (t
-                         (let ((stdout-text
-                                (if (buffer-live-p stdout-buf)
-                                    (with-current-buffer stdout-buf
-                                      (gptel-agent--sanitize-buffer "WebFetch")
-                                      (string-trim (buffer-string)))
-                                  "")))
-                           (funcall finish
-                                    (concat
-                                     (format "Error: WebFetch failed (%s)"
-                                             (string-trim event))
-                                     (unless (string-empty-p stderr-text)
-                                       (concat "\n" stderr-text))
-                                     (unless (string-empty-p stdout-text)
-                                       (concat "\n" stdout-text)))))))))))))
+               (proc (make-process
+                      :name "gptel-agent-ax"
+                      :buffer stdout-buf
+                      :stderr stderr-buf
+                      :command (cons exe args)
+                      :connection-type 'pipe
+                      :coding '(utf-8-unix . utf-8-unix)
+                      :noquery t
+                      :sentinel sentinel)))
           (setq watchdog
                 (run-at-time
                  (+ timeout-secs 5) nil
@@ -590,23 +598,23 @@ pdftotext(1) or base64(1)]"))
 
 If URL is a YouTube video, fetch the video description and transcript
 instead.  Otherwise dispatch according to `gptel-agent-webfetch-backend'."
-  (if-let ((video-id (and (stringp url) (gptel-agent--yt-video-id url))))
-      (gptel-agent--yt-fetch-watch-page tool-cb video-id)
-    (pcase gptel-agent-webfetch-backend
-      ((or 'ax 'auto)
-       (if (not (gptel-agent--valid-http-url-p url))
-           (funcall tool-cb
-                    (format "Error: WebFetch requires a valid http(s) URL (got %S)" url))
-         (let ((exe (and (stringp gptel-agent-webfetch-ax-executable)
-                         (not (string-empty-p gptel-agent-webfetch-ax-executable))
-                         (executable-find gptel-agent-webfetch-ax-executable))))
-           (cond
-            (exe (gptel-agent--read-url-ax tool-cb url exe))
-            ((eq gptel-agent-webfetch-backend 'auto)
-             (gptel-agent--read-url-emacs tool-cb url))
-            (t (funcall tool-cb
-                        "Error: WebFetch unavailable (`ax' executable not found on PATH)"))))))
-      (_ (gptel-agent--read-url-emacs tool-cb url)))))
+  (let* ((video-id (and (stringp url) (gptel-agent--yt-video-id url)))
+         (use-ax (and (not video-id) (memq gptel-agent-webfetch-backend '(ax auto))))
+         (valid-url (and use-ax (gptel-agent--valid-http-url-p url)))
+         (ax-exe (and valid-url (gptel-agent--webfetch-ax-exe))))
+    (cond
+     (video-id
+      (gptel-agent--yt-fetch-watch-page tool-cb video-id))
+     ((and use-ax (not valid-url))
+      (funcall tool-cb
+               (format "Error: WebFetch requires a valid http(s) URL (got %S)" url)))
+     (ax-exe
+      (gptel-agent--read-url-ax tool-cb url ax-exe))
+     ((eq gptel-agent-webfetch-backend 'ax)
+      (funcall tool-cb
+               "Error: WebFetch unavailable (`ax' executable not found on PATH)"))
+     (t
+      (gptel-agent--read-url-emacs tool-cb url)))))
 
 ;;;; Fetch youtube transcript
 (defun gptel-agent--yt-video-id (url)
