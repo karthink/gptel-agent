@@ -440,6 +440,151 @@ A non-unique OLD-STR must not be replaced at all."
     (should (equal (gptel-agent-test-file-content file)
                    "alpha\nbeta\ngamma\n"))))
 
+;;;; Agent task (subagent) confirmation lifecycle
+
+(ert-deftest gptel-agent-test-task-copies-markers-not-cursor ()
+  "Test that `gptel-agent--task' copies parent markers and ignores cursor."
+  (require 'gptel-openai)
+  (with-temp-buffer
+    (insert "Prompt line\n\nAssistant response\n")
+    (let* ((gptel-backend (gptel-make-openai "Stub" :models '(stub)))
+           (gptel-model 'stub)
+           (parent-marker (copy-marker (point-max) nil))
+           (gptel--fsm-last (gptel-make-fsm
+                             :info (list :buffer (current-buffer)
+                                         :tracking-marker parent-marker)))
+           (gptel-agent--agents '(("researcher" :system "test")))
+           (captured-pos nil)
+           (captured-cb nil)
+           (captured-context nil))
+      ;; Move cursor far away from parent-marker.
+      (goto-char (point-min))
+      (cl-letf (((symbol-function 'gptel-request)
+                 (lambda (_prompt &rest args)
+                   (setq captured-pos (plist-get args :position)
+                         captured-cb (plist-get args :callback)
+                         captured-context (plist-get args :context)))))
+        (gptel-agent--task #'ignore "researcher" "desc" "do work")
+        (should (markerp captured-pos))
+        (should-not (eq captured-pos parent-marker))
+        (should (= (marker-position captured-pos) (marker-position parent-marker)))
+        ;; Trigger tool-call display and verify tracking-marker is copied, not aliased.
+        (let* ((tool (gptel-make-tool :name "Read" :function #'ignore))
+               (sub-info (list :buffer (current-buffer)
+                               :backend gptel-backend
+                               :position captured-pos
+                               :context captured-context)))
+          (funcall captured-cb (list 'tool-call (list tool nil #'ignore)) sub-info)
+          (let ((trk (plist-get sub-info :tracking-marker)))
+            (should (markerp trk))
+            (should-not (eq trk parent-marker))
+            (should-not (marker-insertion-type parent-marker)))
+          (when (overlay-buffer captured-context)
+            (delete-overlay captured-context)))))))
+
+(ert-deftest gptel-agent-test-task-handlers-steer-and-error ()
+  "Test that subagent FSM handlers support `TOOL' ask, `TSTR' steer, and `ERRS'."
+  (require 'gptel-openai)
+  ;; TOOL handler updates status to prompt for confirmation.
+  (should (memq #'gptel--update-tool-ask
+                (alist-get 'TOOL gptel-agent-request--handlers)))
+  ;; TSTR handler injects steering message and transitions without calling 2-arg callback.
+  (let* ((backend (gptel-make-openai "Stub" :models '(stub)))
+         (injected nil)
+         (transitioned nil)
+         (cb-called nil)
+         (info (list :backend backend
+                     :data (list :messages '())
+                     :steering-message "Use rg instead"
+                     :callback (lambda (_r _i) (setq cb-called t))))
+         (fsm (gptel-make-fsm :state 'TSTR
+                              :table gptel-send--transitions
+                              :handlers gptel-agent-request--handlers
+                              :info info)))
+    (cl-letf (((symbol-function 'gptel--inject-prompt)
+               (lambda (_b _d prompt) (setq injected prompt)))
+              ((symbol-function 'gptel--fsm-transition)
+               (lambda (f) (setq transitioned f))))
+      (gptel-agent--handle-tool-steer fsm))
+    (should injected)
+    (should-not (plist-get info :steering-message))
+    (should (eq transitioned fsm))
+    (should-not cb-called))
+  ;; ERRS handler cleans up task overlay and calls main-cb exactly once.
+  (with-temp-buffer
+    (insert "Assistant text\n")
+    (let* ((gptel-backend (gptel-make-openai "Stub" :models '(stub)))
+           (gptel-model 'stub)
+           (parent-marker (copy-marker (point-max)))
+           (gptel--fsm-last (gptel-make-fsm
+                             :info (list :buffer (current-buffer)
+                                         :tracking-marker parent-marker)))
+           (gptel-agent--agents '(("researcher" :system "test")))
+           (results nil)
+           (captured-cb nil)
+           (captured-ov nil))
+      (cl-letf (((symbol-function 'gptel-request)
+                 (lambda (_prompt &rest args)
+                   (setq captured-cb (plist-get args :callback)
+                         captured-ov (plist-get args :context)))))
+        (gptel-agent--task (lambda (r) (push r results))
+                           "researcher" "desc" "do work")
+        (let* ((info (list :context captured-ov
+                           :callback captured-cb
+                           :error "Stopped by hook"))
+               (fsm (gptel-make-fsm :state 'ERRS :info info)))
+          (gptel-agent--handle-error fsm)
+          ;; Second error notification must be a no-op.
+          (gptel-agent--handle-error fsm)
+          (should (= (length results) 1))
+          (should (string-search "Stopped by hook" (car results)))
+          (should-not (overlay-buffer captured-ov)))))))
+
+(ert-deftest gptel-agent-test-task-reject-cleans-up-subagent ()
+  "Test that cancelling a subagent tool call deletes overlays and returns to parent."
+  (require 'gptel-openai)
+  (with-temp-buffer
+    (insert "Assistant text\n")
+    (let* ((gptel-backend (gptel-make-openai "Stub" :models '(stub)))
+           (gptel-model 'stub)
+           (parent-marker (copy-marker (point-max)))
+           (gptel--fsm-last (gptel-make-fsm
+                             :info (list :buffer (current-buffer)
+                                         :tracking-marker parent-marker)))
+           (gptel-agent--agents '(("researcher" :system "test")))
+           (results nil)
+           (captured-pos nil)
+           (captured-cb nil)
+           (captured-ov nil))
+      (cl-letf (((symbol-function 'gptel-request)
+                 (lambda (_prompt &rest args)
+                   (setq captured-pos (plist-get args :position)
+                         captured-cb (plist-get args :callback)
+                         captured-ov (plist-get args :context)))))
+        (gptel-agent--task (lambda (r) (push r results))
+                           "researcher" "desc" "do work")
+        (let* ((tool (gptel-make-tool
+                      :name "Bash"
+                      :args '((:name "command" :type string))
+                      :function #'ignore))
+               (sub-info (list :buffer (current-buffer)
+                               :backend gptel-backend
+                               :position captured-pos
+                               :context captured-ov)))
+          (funcall captured-cb (list 'tool-call (list tool '(:command "echo hi") #'ignore)) sub-info)
+          (let ((tool-ov (cl-loop for o in (overlays-in (point-min) (point-max))
+                                  when (overlay-get o 'gptel-tool) return o)))
+            (should tool-ov)
+            (should (functionp (plist-get sub-info :reject-callback)))
+            ;; Simulate pressing C-c C-k on the tool overlay.
+            (let ((cancel-cmd (lookup-key (overlay-get tool-ov 'keymap) (kbd "C-c C-k"))))
+              (should (commandp cancel-cmd))
+              (funcall cancel-cmd))
+            (should-not (overlay-buffer tool-ov))
+            (should-not (overlay-buffer captured-ov))
+            (should (= (length results) 1))
+            (should (string-search "aborted" (car results)))))))))
+
 (provide 'gptel-agent-test-tools)
 
 ;;; gptel-agent-test-tools.el ends here

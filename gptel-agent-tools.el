@@ -1380,14 +1380,35 @@ the known skills as string ready to be included to the context."
           (format "Could not load body of skill %s" skill))))))
 
 ;;; Task tool (sub-agent)
+(defun gptel-agent--handle-tool-steer (fsm)
+  "Inject steering message into subagent FSM and transition."
+  (when-let* ((info (gptel-fsm-info fsm))
+              (steer-list (plist-get info :steering-message))
+              (steer (apply #'concat (ensure-list steer-list))))
+    (gptel--inject-prompt
+     (plist-get info :backend) (plist-get info :data)
+     (gptel--parse-list (plist-get info :backend) (list steer)))
+    (plist-put info :steering-message nil))
+  (gptel--fsm-transition fsm))
+
+(defun gptel-agent--handle-error (fsm)
+  "Notify the subagent callback when FSM transitions to `ERRS'."
+  (when-let* ((info (gptel-fsm-info fsm))
+              (cb (plist-get info :callback))
+              ((functionp cb)))
+    (funcall cb nil info)))
+
 (defvar gptel-agent-request--handlers
   `((WAIT ,#'gptel-agent--indicate-wait
           ,#'gptel--handle-wait)
     (TPRE ,#'gptel--handle-pre-tool ,#'gptel--fsm-transition)
     (TOOL ,#'gptel-agent--indicate-tool-call
-          ,#'gptel--handle-tool-use)
+          ,#'gptel--handle-tool-use
+          ,#'gptel--update-tool-ask)
     (TRET ,#'gptel--handle-post-tool
-          ,#'gptel--handle-tool-result))
+          ,#'gptel--handle-tool-result)
+    (TSTR ,#'gptel-agent--handle-tool-steer)
+    (ERRS ,#'gptel-agent--handle-error))
   "See `gptel-request--handlers'.")
 
 (defun gptel-agent--task-preview-setup (arg-values _info)
@@ -1509,44 +1530,76 @@ PROMPT is the detailed prompt instructing the agent on what is required."
     (let* ((info (gptel-fsm-info gptel--fsm-last))
            (where (or (plist-get info :tracking-marker)
                       (plist-get info :position)))
+           (task-ov (gptel-agent--task-overlay where agent-type description))
+           (done nil)
+           (finish (lambda (result)
+                     (unless done
+                       (setq done t)
+                       (when (overlay-buffer task-ov)
+                         (delete-overlay task-ov))
+                       (funcall main-cb result))))
+           (cancel-task (lambda (&optional _info)
+                          (funcall
+                           finish
+                           (format "Error: Task \"%s\" was aborted by the user. \
+%s could not finish."
+                                   description agent-type))))
            (partial (format "%s result for task: %s\n\n"
                             (capitalize agent-type) description)))
       (gptel--update-status " Calling Agent..." 'font-lock-escape-face)
       (gptel-request prompt
-        :context (gptel-agent--task-overlay where agent-type description)
+        :buffer (or (and (markerp where) (marker-buffer where)) (current-buffer))
+        :position (copy-marker where)
+        :context task-ov
         :fsm (gptel-make-fsm :table gptel-send--transitions
                              :handlers gptel-agent-request--handlers)
         :transforms (list #'gptel--transform-add-context)
         :callback
         (lambda (resp info)
-          (let ((ov (plist-get info :context)))
+          (unless done
             (pcase resp
               ('nil
-               (delete-overlay ov)
-               (funcall main-cb
+               (funcall finish
                         (format "Error: Task %s could not finish task \"%s\". \
 
 Error details: %S"
                                 agent-type description (plist-get info :error))))
               (`(tool-call . ,calls)
                (unless (plist-get info :tracking-marker)
-                 (plist-put info :tracking-marker where))
-               (gptel--display-tool-calls calls info))
+                 (plist-put info :tracking-marker (copy-marker where)))
+               (plist-put info :reject-callback cancel-task)
+               (gptel--display-tool-calls calls info)
+               ;; Wrap C-c C-k on the tool overlay so cancelling tears down the
+               ;; subagent even on gptel versions without `:reject-callback'.
+               (when-let* ((start (plist-get info :position))
+                           (buf (and (markerp start) (marker-buffer start)))
+                           ((buffer-live-p buf)))
+                 (with-current-buffer buf
+                   (when-let* ((tool-ov
+                                (cl-loop for o in (overlays-in (point-min) (point-max))
+                                         when (and (overlay-get o 'gptel-tool)
+                                                   (eq (overlay-get o 'info) info))
+                                         return o)))
+                     (let ((map (make-sparse-keymap)))
+                       (set-keymap-parent map (or (overlay-get tool-ov 'keymap)
+                                                  gptel-tool-call-actions-map))
+                       (define-key map (kbd "C-c C-k")
+                         (lambda ()
+                           (interactive)
+                           (gptel--reject-tool-calls
+                            (overlay-get tool-ov 'gptel-tool) tool-ov)
+                           (funcall cancel-task info)))
+                       (overlay-put tool-ov 'keymap map))))))
               ((pred stringp)
                (setq partial (concat partial resp))
                ;; If tool use is pending, the agent isn't done, so we just
                ;; accumulate output without printing it.  We print at the end.
                (unless (plist-get info :tool-use)
-                 (delete-overlay ov)
                  (when-let* ((transformer (plist-get info :transformer)))
                    (setq partial (funcall transformer partial)))
-                 (funcall main-cb partial)))
+                 (funcall finish partial)))
               ('abort
-               (delete-overlay ov)
-               (funcall main-cb
-                        (format "Error: Task \"%s\" was aborted by the user. \
-%s could not finish."
-                                description agent-type))))))))))
+               (funcall cancel-task info)))))))))
 
 ;;; Register tool call preview functions
 
